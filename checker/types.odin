@@ -3017,7 +3017,7 @@ union_tag_size :: proc(u: ^Type) -> i64 {
 		max_align = 1
 	} else if len(u.Union.variants) < 1 << 16 {
 		max_align = 2
-	} else if len(u.Union.variants) < 1 << 32 {
+	} else if n < 1 << 32 {
 		max_align = 4
 	} else {
 		compiler_error("how many variants do you have?! %d", len(u.Union.variants))

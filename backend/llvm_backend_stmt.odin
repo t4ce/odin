@@ -3384,7 +3384,12 @@ lb_build_static_variables :: proc(p: ^lbProcedure, vd: ^checker.AstValueDecl) {
 			e.token.string,
 			e.token.pos.offset,
 		)
-		global := lb_data_declare(m, e.type, mangled_name)
+		global := lb_data_declare(
+			m,
+			e.type,
+			mangled_name,
+			thread_local = e.Variable.thread_local_model != "",
+		)
 		item := &m.elf_data[global.id]
 		item.align = max(item.align, int(e.Variable.custom_align))
 
@@ -3401,6 +3406,9 @@ lb_build_static_variables :: proc(p: ^lbProcedure, vd: ^checker.AstValueDecl) {
 				if checker.is_type_any(e.type) &&
 				   !checker.is_type_untyped_nil(tav.type) {
 					var_type := checker.default_type(tav.type)
+					// Upstream also makes the box thread-local. A thread-local initializer
+					// cannot hold the address of another thread-local, so every thread's
+					// `any` points to one shared box.
 					box := lb_data_declare(
 						m,
 						var_type,

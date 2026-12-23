@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "../host"
 import "core:sync"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
@@ -8,8 +9,6 @@ import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
 import "core:mem"
 import "core:slice"
-import "core:time"
-import "base:runtime"
 
 LB_AMD64_SWIFTSELF_CC :: len(amd64.CC_TABLE)
 
@@ -291,7 +290,7 @@ lb_abi_cache: map[lbAbiCacheKey]lbFunctionType
 lb_abi_function_type_cached :: proc(type: ^Type, m: ^lbModule) -> lbFunctionType {
 	key := lbAbiCacheKey{type, m != nil && m.gen != nil && m.gen.odin_swiftself}
 	if ft, found := lb_abi_cache[key]; found do return ft
-	context.allocator = runtime.heap_allocator()
+	context.allocator = host.api.allocator
 	ft := lb_abi_function_type(type, context.allocator, m)
 	lb_abi_cache[key] = ft
 	return ft
@@ -931,20 +930,20 @@ lbAbiBodyStorage :: struct {
 }
 
 lb_abi_init_body_storage :: proc(body: ^lbAbiBodyStorage) {
-	graph_err := arna.init(&body.graph, 64 * 1024 * 1024)
+	graph_err := host.arena_init(&body.graph, 64 * 1024 * 1024)
 	assert(graph_err == nil)
-	meta_err := arna.init(&body.meta, 64 * 1024 * 1024)
+	meta_err := host.arena_init(&body.meta, 64 * 1024 * 1024)
 	assert(meta_err == nil)
 	for &temp in body.temps {
-		err := arna.init(&temp, 1 << 30)
+		err := host.arena_init(&temp, 1 << 30)
 		assert(err == nil)
 	}
 }
 
 lb_abi_destroy_body_storage :: proc(body: ^lbAbiBodyStorage) {
-	arna.destroy(&body.graph)
-	arna.destroy(&body.meta)
-	for &temp in body.temps do arna.destroy(&temp)
+	host.arena_destroy(&body.graph)
+	host.arena_destroy(&body.meta)
+	for &temp in body.temps do host.arena_destroy(&temp)
 }
 
 lb_abi_reset_body_storage :: proc(body: ^lbAbiBodyStorage) {
@@ -953,12 +952,9 @@ lb_abi_reset_body_storage :: proc(body: ^lbAbiBodyStorage) {
 	for &temp in body.temps do reset(&temp, 16 << 20)
 
 	reset :: proc(arena: ^arna.Allocator, keep: uint) {
-		arna.reset(arena, false)
-		if arena.commited > keep {
-			// A rare large procedure should not keep its whole working set warm.
-			arna.decommit(arena.ptr[keep:], arena.commited - keep)
-			arena.commited = keep
-		}
+		host.arena_reset(arena, false)
+		// A rare large procedure should not keep its whole working set warm.
+		host.arena_trim(arena, keep)
 	}
 }
 
@@ -1014,15 +1010,15 @@ lb_abi_close_body :: proc(p: ^lbProcedure) {
 	}
 
 	emission := &lb_backend_worker.emission if lb_backend_worker != nil else &pool.emission
-	begin: time.Tick
-	if pool.profile && !parallel do begin = time.tick_now()
+	begin: host.Tick
+	if pool.profile && !parallel do begin = host.tick_now()
 	lb_body_task_run(body, result, m.allocator, emission)
 	lb_lock_symbols(m)
 	if body.task.save_stencil do resize(&m.inline_procs, len(m.elf_procs))
 	lb_body_result_commit(result, m, id)
 	lb_unlock_symbols(m)
 	if !parallel {
-		if pool.profile do pool.timing.serial_tail += time.tick_since(begin)
+		if pool.profile do pool.timing.serial_tail += host.tick_since(begin)
 		lb_curr_procedure = p.abi_parent
 		lb_abi_restore_body(p, &body.saved)
 		p.is_done = true
@@ -1119,7 +1115,7 @@ lbAbiEmitBlock :: struct {
 lb_abi_destroy_emit_storage :: proc(storage: ^lbAbiEmitStorage) {
 	for block := storage.current; block != nil; block = storage.current {
 		storage.current = block.prev
-		for &arena in block.arenas do arna.destroy(&arena)
+		for &arena in block.arenas do host.arena_destroy(&arena)
 		free(block, checker.heap_allocator())
 	}
 }
@@ -1139,7 +1135,7 @@ lb_abi_emit_body :: proc(
 		block.prev = storage.current
 		storage.current = block
 		for &arena in block.arenas {
-			err := arna.init(&arena, 1 << 30)
+			err := host.arena_init(&arena, 1 << 30)
 			assert(err == nil)
 		}
 	}
@@ -1157,6 +1153,8 @@ lb_abi_emit_body :: proc(
 			ptr = arena.ptr[start:],
 			commited = arena.commited - start,
 			reserved = arena.reserved - start,
+			asoc = arena.asoc,
+			commit = arena.commit,
 		}
 	}
 	out := lb_emit_proc_code(

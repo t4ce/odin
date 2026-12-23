@@ -1,14 +1,14 @@
 package checker
 
-import "core:c/libc"
-import "core:fmt"
+import "../host"
+import "core:mem"
 import "core:strings"
 
 debugf :: proc(format: string, args: ..any) {
 	if build_context.show_debug_messages {
 		mutex_lock(&debugf_mutex)
-		fmt.eprintf("[DEBUG] ")
-		fmt.eprintf(format, ..args)
+		host.eprintf("[DEBUG] ")
+		host.eprintf(format, ..args)
 		mutex_unlock(&debugf_mutex)
 	}
 }
@@ -17,7 +17,7 @@ string_compare :: proc(a, b: string) -> i32 {
 	if raw_data(a) == raw_data(b) {return i32(len(a) - len(b))}
 	if raw_data(a) == nil {return -1}
 	if raw_data(b) == nil {return +1}
-	res := libc.memcmp(raw_data(a), raw_data(b), uint(min(len(a), len(b))))
+	res := i32(mem.compare_ptrs(raw_data(a), raw_data(b), min(len(a), len(b))))
 	if res == 0 {res = i32(len(a) - len(b))}
 	return res
 }

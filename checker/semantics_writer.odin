@@ -1,7 +1,7 @@
 package checker
 
+import "../host"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import "core:sync"
 
@@ -835,12 +835,7 @@ export_semantics :: proc(c: ^Checker) {
 	sw_array_end(&w)
 	sw_map_end(&w)
 
-	path := alloc_cstring(
-		temporary_allocator(),
-		build_context.export_semantics_file,
-	)
-	f, file_err := os.create(string(path))
-	if file_err != nil {
+	if host.api->write_file(build_context.export_semantics_file, w.buf[:]) != .None {
 		error(
 			TokenPos{},
 			"Unable to create the semantics file '%s'",
@@ -848,6 +843,4 @@ export_semantics :: proc(c: ^Checker) {
 		)
 		return
 	}
-	defer os.close(f)
-	os.write(f, w.buf[:])
 }

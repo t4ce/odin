@@ -1,7 +1,5 @@
 package checker
 
-import "core:fmt"
-
 make_token_ident_string :: proc(s: string) -> Token {
 	t := Token {
 		kind   = Token_Ident,
@@ -49,6 +47,3 @@ token_is_shift :: proc(t: TokenKind) -> bool {
 	return t == Token_Shl || t == Token_Shr
 }
 
-print_token :: proc(t: Token) {
-	fmt.printf("%s\n", t.string)
-}

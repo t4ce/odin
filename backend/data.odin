@@ -3,7 +3,6 @@ package backend
 import "../checker"
 import "core:sync"
 import "../vendored/odin-son/bac"
-import "core:fmt"
 import "core:strings"
 
 lbDataImage :: struct {
@@ -104,24 +103,21 @@ lb_data_declare :: proc(
 	name := "",
 	binding: Elf_Binding = .Local,
 	image: ^lbDataImage = nil,
+	thread_local := false,
 ) -> lbSymbol {
 	lb_lock_symbols(m)
 	defer lb_unlock_symbols(m)
 	assert(len(m.elf_data) < int(ELF_LIBCALL_BASE))
 	context.allocator = m.allocator
-	name := name
-	if name == "" {
-		assert(binding == .Local)
-		name = fmt.aprintf("__$data-%d", m.global_array_index)
-		m.global_array_index += 1
-	} else {
-		name = strings.clone(name)
-	}
+	// An anonymous item is named once `lb_canonical_symbols` orders it.
+	assert(name != "" || binding == .Local)
+	name := strings.clone(name)
 
-	symbol := lbSymbol{.Data, u32(len(m.elf_data)), t}
+	symbol := lbSymbol{.Data, u32(len(m.elf_data)), t, thread_local}
 	item := Elf_Data {
-		name    = name,
-		binding = binding,
+		name         = name,
+		binding      = binding,
+		thread_local = thread_local,
 	}
 	if binding != .Undefined {
 		item.align = int(checker.type_align_of(t))
@@ -396,7 +392,7 @@ lb_materialize_static_value :: proc(
 		node: bac.Node_ID
 		switch reloc.kind {
 		case .Data:
-			global := bac.add_global(&p.ir, "global", reloc.id)
+			global := bac.add_global(&p.ir, "global", {idx = reloc.id})
 			node = bac.add_global_addr(&p.ir, "address", global)
 		case .Proc:
 			node = bac.add_proc_addr(&p.ir, "proc", reloc.id)

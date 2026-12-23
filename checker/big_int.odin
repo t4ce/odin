@@ -392,12 +392,6 @@ big_int_or :: proc(dst, x, y: ^BigInt) {
 	big_int_assert(big.bit_or(dst, x, y))
 }
 
-debug_print_big_int :: proc(x: ^BigInt) {
-	s := big_int_to_string(context.allocator, x, 10)
-	defer delete(s)
-	fmt.eprintf("[DEBUG] %s\n", s)
-}
-
 big_int_not :: proc(dst, x: ^BigInt, bit_count: i32, is_signed: bool) {
 	assert(bit_count >= 0)
 	big_int_detach(dst, x)

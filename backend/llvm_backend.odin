@@ -1,14 +1,12 @@
 package backend
 
+import "../host"
 import "../checker"
 import "base:runtime"
 import "core:fmt"
-import "core:os"
 import "core:slice"
 import "core:strings"
-import jobs "../pool"
 import "core:sync"
-import "core:time"
 
 // Source: Odin/src/llvm_backend.cpp at 709b1cf51.
 
@@ -1597,6 +1595,18 @@ lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 	context.allocator = m.allocator
 	e := sync.atomic_load(&var.decl.entity)
 	is_foreign, is_export := e.Variable.is_foreign, e.Variable.is_export
+	// Every model is lowered as local-exec: the symbol must be defined in the
+	// executable, which a foreign one may not be.
+	thread_local := e.Variable.thread_local_model != ""
+	if thread_local && is_foreign {
+		// Drops the frontend's printed warnings so that only this error is printed.
+		if checker.errors_already_printed do checker.print_all_errors()
+		checker.error(
+			e.token,
+			"Thread-local storage is not supported by this backend for foreign variables: '%s' is @(thread_local)",
+			e.token.string,
+		)
+	}
 	name := lb_get_entity_name(m, e)
 	binding: Elf_Binding = .Local
 	if is_foreign {
@@ -1611,10 +1621,17 @@ lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 			m.elf_data[existing.id].binding == .Undefined &&
 			is_foreign,
 		)
+		assert(m.elf_data[existing.id].thread_local == thread_local)
 		var.var = existing
 		var.var.type = e.type
 	} else {
-		var.var = lb_data_declare(m, e.type, name, binding)
+		var.var = lb_data_declare(
+			m,
+			e.type,
+			name,
+			binding,
+			thread_local = thread_local,
+		)
 		if !is_foreign {
 			item := &m.elf_data[var.var.id]
 			item.align = max(item.align, int(e.Variable.custom_align))
@@ -2054,7 +2071,7 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 		if p.entity != nil &&
 		   p.entity.pkg == m.info.runtime_package &&
 		   p.entity.token.string == "cstring_len" {
-			// The runtime's optimized scan requires volatile loads.
+			// The runtime's optimized scan needs simd_min, which is unsupported.
 			arg := p.raw_input_parameters[0]
 			non_nil := lb_create_block(p, "cstring.non_nil")
 			is_nil := lb_create_block(p, "cstring.nil")
@@ -2095,43 +2112,39 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	m := &gen.default_module
 	pool := m.backend_pool
-	begin: time.Tick
-	if pool.profile do begin = time.tick_now()
-	jobs.serial(pool.threads, prelude, gen)
+	begin: host.Tick
+	if pool.profile do begin = host.tick_now()
+	prelude(gen)
 	if pool.threads > 1 {
 		// Only the selected procedures are counted, not the startup code the prelude lowered.
 		if dev_only_procs && pool.show_stats do lb_clear_worker_stats(pool)
-		if pool.profile do pool.work_begin = time.tick_now()
-		jobs.run(pool.threads, lb_backend_run_worklist, m)
-		if pool.profile do pool.timing.lowering = time.tick_since(pool.work_begin)
+		if pool.profile do pool.work_begin = host.tick_now()
+		lb_backend_run_stage(pool, lb_backend_run_worklist, m)
+		if pool.profile do pool.timing.lowering = host.tick_since(pool.work_begin)
 		m.dev_only_lowered = pool.worklist.first_done
 		assert(pool.worklist.only_first || len(pool.worklist.awaiting_parent) == 0)
 	} else if pool.profile {
-		pool.timing.lowering = time.tick_since(begin)
+		pool.timing.lowering = host.tick_since(begin)
 	}
 	if m.dev_only_lowered != 0 {
-		fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
-		if pool.show_stats do jobs.serial(pool.threads, lb_log_worker_stats, pool)
-		os.exit(0)
+		host.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
+		if pool.show_stats do lb_log_worker_stats(pool)
+		host.api->exit(0)
 	}
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
-	report := lbReport{gen = gen}
-	jobs.serial(pool.threads, report_unsupported, &report)
-	return report.ok && !checker.any_errors()
+	lb_add_foreign_library_paths(gen)
+	ok := lb_report_unsupported(m)
+	return ok && !checker.any_errors()
 
-	report_unsupported :: proc(_: int, data: rawptr) {
-		report := (^lbReport)(data)
-		lb_add_foreign_library_paths(report.gen)
-		report.ok = lb_report_unsupported(&report.gen.default_module)
-	}
-
-	prelude :: proc(_: int, data: rawptr) {
-		gen := (^lbGenerator)(data)
+	prelude :: proc(gen: ^lbGenerator) {
 		m := &gen.default_module
 		pool := m.backend_pool
-		if len(pool.workers) != 0 do lb_backend_worker = &pool.workers[0]
-		begin: time.Tick
-		if pool.profile do begin = time.tick_now()
+		if len(pool.workers) != 0 {
+			lb_backend_worker = &pool.workers[checker.current_thread_index()]
+		}
+		defer lb_backend_worker = nil
+		begin: host.Tick
+		if pool.profile do begin = host.tick_now()
 		lb_register_module_globals(m)
 		lb_create_global_procedures_and_types(gen, gen.info, false)
 
@@ -2155,16 +2168,11 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 		}
 		m.prelude_done = true
 		if pool.threads == 1 {
-			if pool.profile do pool.timing.prelude = time.tick_since(begin)
+			if pool.profile do pool.timing.prelude = host.tick_since(begin)
 			lb_generate_procedures(gen, false)
 		} else {
 			lb_worklist_init(m)
-			if pool.profile do pool.timing.prelude = time.tick_since(begin)
+			if pool.profile do pool.timing.prelude = host.tick_since(begin)
 		}
 	}
-}
-
-lbReport :: struct {
-	gen: ^lbGenerator,
-	ok:  bool,
 }

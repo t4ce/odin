@@ -1,7 +1,7 @@
 package backend
 
+import "../host"
 import "../checker"
-import "core:fmt"
 import "core:strings"
 import "core:slice"
 import "core:sync"
@@ -12,8 +12,6 @@ lbUnsupportedFeature :: enum {
 	Must_Tail,
 	Foreign_ABI,
 	Atomic,
-	Atomic_Fence,
-	Thread_Local,
 	Volatile,
 	Non_Temporal,
 	SIMD,
@@ -36,9 +34,7 @@ lb_unsupported_feature_names := [lbUnsupportedFeature]string {
 	.Asm_Template    = "assembly template",
 	.Must_Tail       = "#must_tail",
 	.Foreign_ABI     = "foreign ABI",
-	.Atomic          = "atomic operation",
-	.Atomic_Fence    = "atomic fence",
-	.Thread_Local    = "thread-local storage",
+	.Atomic          = "16-byte atomic operation",
 	.Volatile        = "volatile memory access",
 	.Non_Temporal    = "non-temporal memory access",
 	.SIMD            = "SIMD operation",
@@ -61,14 +57,16 @@ lbUnsupportedDiagnostic :: struct {
 	detail:  string,
 }
 
+lb_unsupported_diagnostic_less :: proc(a, b: lbUnsupportedDiagnostic) -> bool {
+	if a.pos.file_id != b.pos.file_id do return a.pos.file_id < b.pos.file_id
+	if a.pos.offset != b.pos.offset do return a.pos.offset < b.pos.offset
+	if a.feature != b.feature do return a.feature < b.feature
+	return a.detail < b.detail
+}
+
 lb_report_unsupported :: proc(m: ^lbModule) -> bool {
 	if m.backend_pool.threads > 1 {
-		slice.sort_by(m.unsupported_diagnostics[:], proc(a, b: lbUnsupportedDiagnostic) -> bool {
-			if a.pos.file_id != b.pos.file_id do return a.pos.file_id < b.pos.file_id
-			if a.pos.offset != b.pos.offset do return a.pos.offset < b.pos.offset
-			if a.feature != b.feature do return a.feature < b.feature
-			return a.detail < b.detail
-		})
+		slice.sort_by(m.unsupported_diagnostics[:], lb_unsupported_diagnostic_less)
 	}
 	strict := m.gen != nil && m.gen.unsupported_error
 	severity := "error" if strict else "warning"
@@ -81,16 +79,30 @@ lb_report_unsupported :: proc(m: ^lbModule) -> bool {
 		   checker.get_file_path_string(pos.file_id) != "" {
 			location = string(checker.token_pos_to_string(pos))
 		}
-		fmt.eprintf(
+		host.eprintf(
 			"%s %s: unsupported %s",
 			location,
 			severity,
 			lb_unsupported_feature_names[diagnostic.feature],
 		)
-		if diagnostic.detail != "" do fmt.eprintf(" (%s)", diagnostic.detail)
-		fmt.eprintf("%s\n", suffix)
+		if diagnostic.detail != "" do host.eprintf(" (%s)", diagnostic.detail)
+		host.eprintf("%s\n", suffix)
 	}
+	// The backend reports some errors through the checker, e.g. a referenced
+	// foreign @(thread_local).
+	if checker.any_errors() do checker.print_all_errors()
 	return !strict || len(m.unsupported_diagnostics) == 0
+}
+
+lb_unsupported_pos :: proc(
+	p: ^lbProcedure,
+	pos: checker.TokenPos,
+) -> checker.TokenPos {
+	pos := pos
+	if pos.line <= 0 && p.curr_expr != nil do pos = checker.ast_token(p.curr_expr).pos
+	if pos.line <= 0 && p.curr_stmt != nil do pos = checker.ast_token(p.curr_stmt).pos
+	if pos.line <= 0 && p.entity != nil do pos = p.entity.token.pos
+	return pos
 }
 
 lb_emit_unsupported :: proc(
@@ -100,10 +112,7 @@ lb_emit_unsupported :: proc(
 	detail := "",
 ) {
 	if p.current == nil || p.current.terminated do return
-	pos := pos
-	if pos.line <= 0 && p.curr_expr != nil do pos = checker.ast_token(p.curr_expr).pos
-	if pos.line <= 0 && p.curr_stmt != nil do pos = checker.ast_token(p.curr_stmt).pos
-	if pos.line <= 0 && p.entity != nil do pos = p.entity.token.pos
+	pos := lb_unsupported_pos(p, pos)
 
 	p.current.unsupported = lbUnsupportedDiagnostic {
 		feature = feature,
@@ -154,19 +163,4 @@ lb_emit_unsupported_addr :: proc(
 ) -> lbAddr {
 	lb_emit_unsupported(p, feature, pos, detail)
 	return {type = type}
-}
-
-lb_trap_thread_local_access :: proc(
-	p: ^lbProcedure,
-	e: ^checker.Entity,
-) -> bool {
-	e := checker.strip_entity_wrapping(e)
-	if e == nil ||
-	   e.kind != checker.Entity_Variable ||
-	   e.Variable.thread_local_model == "" ||
-	   p.module.gen.plain_atomics {
-		return false
-	}
-	lb_emit_unsupported(p, .Thread_Local, {}, e.token.string)
-	return true
 }

@@ -39,9 +39,9 @@ timeout -k 5s 300s bash -ec '
 ' bash "$scratch"
 ```
 
-For port comparisons, add `-port:<built-odinc2>` and `-plain-atomics` to the
-runner invocation. Add `-port-flag:-odin-swiftself` to test the port's
-optional R13 context convention. The runner builds and links the oracle and
+For port comparisons, add `-port:<built-odinc2>` to the runner invocation.
+Add `-port-flag:-odin-swiftself` to test the port's optional R13 context
+convention. The runner builds and links the oracle and
 port separately; its comparisons do not test mixed-object ABI compatibility.
 
 Build the oracle with `odin build <input> -target:linux_amd64 -build-mode:obj
@@ -49,12 +49,9 @@ Build the oracle with `odin build <input> -target:linux_amd64 -build-mode:obj
 -out:<absolute-object-path>` plus the row's arguments. `-use-single-module`
 is oracle-only: at the default optimization level the oracle otherwise emits
 many objects. The port uses `odinc2 build <input> -target:linux_amd64
--build-mode:obj -plain-atomics -no-escape-analysis -no-atomic-analysis
--out:<absolute-object-path>` plus the row's arguments. Every execution row
-needs `-plain-atomics` on the port: even empty `main` reaches
-`runtime.__init_context`, which takes the address of the thread-local default
-temporary allocator. The oracle uses real thread-local storage. The selected
-programs are single-threaded.
+-build-mode:obj -no-escape-analysis -no-atomic-analysis
+-out:<absolute-object-path>` plus the row's arguments. Both compilers use real
+thread-local storage; the port lowers every thread-local model as local-exec.
 
 The runner links both objects with `cc -no-pie -o <executable> <object> -lm`.
 The oracle verification used GNU/Linux with glibc. No extra linker arguments,

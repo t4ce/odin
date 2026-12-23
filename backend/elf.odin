@@ -1,7 +1,7 @@
 package backend
 
+import "../host"
 import "../vendored/odin-son/bac"
-import "../vendored/odin-son/utils/arna"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
@@ -24,11 +24,13 @@ Elf_Proc :: struct {
 }
 
 Elf_Data :: struct {
-	name:    string,
-	binding: Elf_Binding,
-	bytes:   []u8,
-	align:   int,
-	relocs:  []Elf_Data_Reloc,
+	name:         string,
+	binding:      Elf_Binding,
+	bytes:        []u8,
+	align:        int,
+	relocs:       []Elf_Data_Reloc,
+	// Placed in .tdata or .tbss, addressed relative to the thread pointer.
+	thread_local: bool,
 }
 
 Elf_Data_Reloc_Kind :: enum {
@@ -44,8 +46,8 @@ Elf_Data_Reloc :: struct {
 }
 
 // Uses the arna thread-local scratch arenas. Output belongs to allocator.
-// bac relocation IDs index procs for .Text and data for .Global, except
-// for the reserved library and constant IDs. Disable emit_got_imports.
+// bac relocation IDs index procs for .Text and data for .Global and .Tls,
+// except for the reserved library and constant IDs. Disable emit_got_imports.
 emit_elf :: proc(
 	procs: []Elf_Proc,
 	data: []Elf_Data,
@@ -60,7 +62,7 @@ emit_elf :: proc(
 	assert(
 		len(procs) <= int(ELF_LIBCALL_BASE) && len(data) <= int(ELF_LIBCALL_BASE),
 	)
-	scratch, _ := arna.scrath(allocator)
+	scratch, _ := host.scratch_begin(allocator)
 	// A failed append would truncate the object or spin in the padding loops.
 	context.allocator = {checked_allocator_proc, &scratch}
 
@@ -104,11 +106,13 @@ emit_elf :: proc(
 		}
 	}
 
-	data_bytes: [dynamic]u8
+	// Thread-local definitions get their own pair of sections, the template
+	// each thread's block is copied from.
+	data_bytes, tdata_bytes: [dynamic]u8
 	data_off := make([]int, len(data))
-	// Definitions that are still all zero and point nowhere occupy no file space.
-	in_bss := make([]bool, len(data))
+	section_of := make([]Section, len(data))
 	data_align, bss_align, bss_size := 1, 1, 0
+	tdata_align, tbss_align, tbss_size := 1, 1, 0
 	for &item, i in data {
 		if item.binding == .Undefined {
 			assert(len(item.bytes) == 0 && len(item.relocs) == 0)
@@ -116,18 +120,31 @@ emit_elf :: proc(
 		}
 
 		assert(item.align > 0 && item.align & (item.align - 1) == 0)
+		// Definitions that are still all zero and point nowhere occupy no file space.
 		if len(item.relocs) == 0 && slice.all_of(item.bytes, 0) {
-			in_bss[i] = true
-			bss_align = max(bss_align, item.align)
-			bss_size = mem.align_forward_int(bss_size, item.align)
-			data_off[i] = bss_size
-			bss_size += len(item.bytes)
+			align, size := &bss_align, &bss_size
+			section_of[i] = .Bss
+			if item.thread_local {
+				align, size = &tbss_align, &tbss_size
+				section_of[i] = .Tbss
+			}
+			align^ = max(align^, item.align)
+			size^ = mem.align_forward_int(size^, item.align)
+			data_off[i] = size^
+			size^ += len(item.bytes)
 			continue
 		}
-		data_align = max(data_align, item.align)
-		pad(&data_bytes, item.align)
-		data_off[i] = len(data_bytes)
-		append(&data_bytes, ..item.bytes)
+
+		bytes, align := &data_bytes, &data_align
+		section_of[i] = .Data
+		if item.thread_local {
+			bytes, align = &tdata_bytes, &tdata_align
+			section_of[i] = .Tdata
+		}
+		align^ = max(align^, item.align)
+		pad(bytes, item.align)
+		data_off[i] = len(bytes)
+		append(bytes, ..item.bytes)
 	}
 
 	str: [dynamic]u8
@@ -168,13 +185,15 @@ emit_elf :: proc(
 			if item.binding != binding do continue
 			assert(binding == .Local || item.name != "")
 			data_sym[i] = u32(len(symtab))
-			section: Section = .Bss if in_bss[i] else .Data
 			append(
 				&symtab,
 				Elf64_Sym {
 					st_name = strtab_add(&str, item.name),
-					st_info = {bind = bind, type = .Object},
-					st_shndx = .Null if binding == .Undefined else section,
+					st_info = {
+						bind = bind,
+						type = .Tls if item.thread_local else .Object,
+					},
+					st_shndx = section_of[i],
 					st_value = u64(data_off[i]),
 					st_size = u64(len(item.bytes)),
 				},
@@ -224,16 +243,22 @@ emit_elf :: proc(
 					sym = rodata_sym
 					addend = i64(const_off[i] + off)
 				} else {
+					assert(!data[rel.id].thread_local)
 					sym = data_sym[rel.id]
 				}
+			case .Tls:
+				assert(data[rel.id].thread_local)
+				sym = data_sym[rel.id]
+				type = .X86_64_Tpoff32
 			case .Got:
 				panic("ELF emission requires direct bac imports")
 			}
 
-			// bac reports the end of the disp32; ELF uses its beginning.
+			// bac reports the end of the disp32; ELF uses its beginning. Only the
+			// pc-relative kinds are relative to that end.
 			cur: i32
 			mem.copy(&cur, &text[slot], 4)
-			addend += i64(cur) - 4
+			addend += i64(cur) - (0 if rel.kind == .Tls else 4)
 			mem.zero(&text[slot], 4)
 
 			append(
@@ -247,15 +272,20 @@ emit_elf :: proc(
 		}
 	}
 
-	data_rels: [dynamic]Elf64_Rela
+	data_rels, tdata_rels: [dynamic]Elf64_Rela
 	for &item, i in data {
+		bytes, rels := &data_bytes, &data_rels
+		if item.thread_local do bytes, rels = &tdata_bytes, &tdata_rels
 		for rel in item.relocs {
 			assert(int(rel.offset) + 8 <= len(item.bytes))
+			// The address of a thread-local is not a link-time constant; the
+			// frontend initializes such pointers at runtime.
+			assert(rel.kind == .Proc || !data[rel.id].thread_local)
 			slot := data_off[i] + int(rel.offset)
 			sym := proc_sym[rel.id] if rel.kind == .Proc else data_sym[rel.id]
-			mem.zero(&data_bytes[slot], 8)
+			mem.zero(&bytes[slot], 8)
 			append(
-				&data_rels,
+				rels,
 				Elf64_Rela {
 					r_offset = u64(slot),
 					r_info = {sym = sym, type = .X86_64_Abs64},
@@ -273,6 +303,9 @@ emit_elf :: proc(
 	name_data := strtab_add(&shstr, ".data")
 	name_reladata := strtab_add(&shstr, ".rela.data")
 	name_bss := strtab_add(&shstr, ".bss")
+	name_tdata := strtab_add(&shstr, ".tdata")
+	name_relatdata := strtab_add(&shstr, ".rela.tdata")
+	name_tbss := strtab_add(&shstr, ".tbss")
 	name_symtab := strtab_add(&shstr, ".symtab")
 	name_strtab := strtab_add(&shstr, ".strtab")
 	name_shstrtab := strtab_add(&shstr, ".shstrtab")
@@ -288,10 +321,13 @@ emit_elf :: proc(
 	rodata_off := eb_bytes(&b, rodata[:])
 	pad(&b, data_align)
 	data_file_off := eb_bytes(&b, data_bytes[:])
+	pad(&b, tdata_align)
+	tdata_file_off := eb_bytes(&b, tdata_bytes[:])
 
 	pad(&b, 8)
 	rela_off := eb_bytes(&b, mem.slice_to_bytes(rels[:]))
 	rela_data_off := eb_bytes(&b, mem.slice_to_bytes(data_rels[:]))
+	rela_tdata_off := eb_bytes(&b, mem.slice_to_bytes(tdata_rels[:]))
 	sym_off := eb_bytes(&b, mem.slice_to_bytes(symtab[:]))
 
 	strtab_off := eb_bytes(&b, str[:])
@@ -353,6 +389,33 @@ emit_elf :: proc(
 			sh_offset = u64(len(b)),
 			sh_size = u64(bss_size),
 			sh_addralign = u64(bss_align),
+		},
+		.Tdata = {
+			sh_name = name_tdata,
+			sh_type = .Progbits,
+			sh_flags = {.Alloc, .Write, .Tls},
+			sh_offset = u64(tdata_file_off),
+			sh_size = u64(len(tdata_bytes)),
+			sh_addralign = u64(tdata_align),
+		},
+		.Rela_Tdata = {
+			sh_name = name_relatdata,
+			sh_type = .Rela,
+			sh_flags = {.Info_Link},
+			sh_offset = u64(rela_tdata_off),
+			sh_size = u64(len(tdata_rels) * size_of(Elf64_Rela)),
+			sh_link = u32(Section.Symtab),
+			sh_info = u32(Section.Tdata),
+			sh_addralign = 8,
+			sh_entsize = size_of(Elf64_Rela),
+		},
+		.Tbss = {
+			sh_name = name_tbss,
+			sh_type = .Nobits,
+			sh_flags = {.Alloc, .Write, .Tls},
+			sh_offset = u64(len(b)),
+			sh_size = u64(tbss_size),
+			sh_addralign = u64(tbss_align),
 		},
 		.Symtab = {
 			sh_name = name_symtab,
@@ -475,6 +538,7 @@ emit_elf :: proc(
 		Alloc,
 		Execinstr,
 		Info_Link = 6,
+		Tls = 10,
 	}
 
 	Sym_Bind :: enum u8 {
@@ -486,6 +550,7 @@ emit_elf :: proc(
 		Object  = 1,
 		Func    = 2,
 		Section = 3,
+		Tls     = 6,
 	}
 
 	Sym_Info :: bit_field u8 {
@@ -494,9 +559,10 @@ emit_elf :: proc(
 	}
 
 	Reloc_Type :: enum u32 {
-		X86_64_Abs64 = 1,
-		X86_64_Pc32  = 2,
-		X86_64_Plt32 = 4,
+		X86_64_Abs64   = 1,
+		X86_64_Pc32    = 2,
+		X86_64_Plt32   = 4,
+		X86_64_Tpoff32 = 23,
 	}
 
 	Rel_Info :: bit_field u64 {
@@ -512,6 +578,9 @@ emit_elf :: proc(
 		Data,
 		Rela_Data,
 		Bss,
+		Tdata,
+		Rela_Tdata,
+		Tbss,
 		Symtab,
 		Strtab,
 		Shstrtab,

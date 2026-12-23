@@ -1,7 +1,7 @@
 package checker
 
+import "../host"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import "core:sync"
 
@@ -752,12 +752,12 @@ global_graph_csr :: proc(
 }
 global_graph_print_entity :: proc(e: ^Entity) {
 	if e == nil {
-		fmt.eprint("?")
+		host.eprint("?")
 		return
 	}
 	pkg := e.pkg.name if e.pkg != nil else "?"
 	file := filename_without_directory(e.file.fullpath) if e.file != nil else "?"
-	fmt.eprintf("%s.%s (%s:%d)", pkg, e.token.string, file, e.token.pos.line)
+	host.eprintf("%s.%s (%s:%d)", pkg, e.token.string, file, e.token.pos.line)
 }
 global_graph_lookup :: proc(
 	w: ^GlobalGraphWalk,
@@ -1418,16 +1418,16 @@ global_group_check_edge :: proc(ctx: ^CheckerContext, e: ^Entity) {
 	sync.atomic_add(&g.missing_edges, 1)
 	if build_context.internal_check_global_edges {
 		by := sync.atomic_load(&ctx.decl.entity) if ctx.decl != nil else nil
-		fmt.eprint("Missing global dependency: ")
+		host.eprint("Missing global dependency: ")
 		global_graph_print_entity(by)
-		fmt.eprint(" needs ")
+		host.eprint(" needs ")
 		global_graph_print_entity(e)
-		fmt.eprint(", which is not in the graph" if v < 0 else "")
+		host.eprint(", which is not in the graph" if v < 0 else "")
 		if global_group_context.entity != by {
-			fmt.eprint(", while checking ")
+			host.eprint(", while checking ")
 			global_graph_print_entity(global_group_context.entity)
 		}
-		fmt.eprint("\n")
+		host.eprint("\n")
 	}
 }
 // NOTE: members in a fixed order, as which member of a cycle is entered first can decide whether it checks,
@@ -1629,11 +1629,11 @@ check_all_global_entities :: proc(c: ^Checker) {
 
 	if build_context.internal_check_global_edges &&
 	   sync.atomic_load(&g.missing_edges) > 0 {
-		fmt.eprintf(
+		host.eprintf(
 			"%d missing global dependencies\n",
 			sync.atomic_load(&g.missing_edges),
 		)
-		os.exit(1)
+		host.api->exit(1)
 	}
 
 	sync.atomic_store_explicit(&in_global_entity_stage, false, .Relaxed)

@@ -1,8 +1,7 @@
 package checker
 
-import c_types "core:c"
-import "core:c/libc"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sync"
 
@@ -211,7 +210,10 @@ add_deps_from_child_to_parent :: proc(decl: ^DeclInfo) {
 		return
 	}
 	for p := decl.parent;
-	    p != nil && (sync.atomic_load(&p.scope.flags) & (ScopeFlag_Pkg | ScopeFlag_Global)) == 0;
+	    p != nil &&
+	    (sync.atomic_load(&p.scope.flags) &
+			    (ScopeFlag_Pkg | ScopeFlag_Global)) ==
+		    0;
 	    p = p.parent {
 		rw_mutex_shared_lock(&decl.deps_mutex)
 		rw_mutex_lock(&p.deps_mutex)
@@ -281,7 +283,10 @@ override_entity_in_scope :: proc(
 
 	if sync.atomic_load(&original_entity.identifier) != nil &&
 	   sync.atomic_load(&original_entity.identifier).kind == Ast_Ident {
-		sync.atomic_store(&sync.atomic_load(&original_entity.identifier).Ident.entity, new_entity)
+		sync.atomic_store(
+			&sync.atomic_load(&original_entity.identifier).Ident.entity,
+			new_entity,
+		)
 	}
 
 	// IMPORTANT NOTE(bill, 2021-04-10): copy only the variants
@@ -485,7 +490,10 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			"A procedure cannot be marked with both @(instrumentation_enter) and @(instrumentation_exit)",
 		)
 		has_instrumentation = false
-		sync.atomic_or(&e.flags, EntityFlag_Require)} else if ac.instrumentation_enter {
+		sync.atomic_or(
+			&e.flags,
+			EntityFlag_Require,
+		)} else if ac.instrumentation_enter {
 		init_core_source_code_location(ctx.checker)
 		if !is_valid_instrumentation_call(e.type) {
 			init_core_source_code_location(ctx.checker)
@@ -498,7 +506,8 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			)
 			gb_string_free(s)
 		}
-		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) ==
+		   0 {
 			error(
 				e.token,
 				"@(instrumentation_enter) procedures must be declared at the file scope",
@@ -512,7 +521,10 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			ctx.info.instrumentation_enter_entity = e
 		}
 		has_instrumentation = false
-		sync.atomic_or(&e.flags, EntityFlag_Require)} else if ac.instrumentation_exit {
+		sync.atomic_or(
+			&e.flags,
+			EntityFlag_Require,
+		)} else if ac.instrumentation_exit {
 		init_core_source_code_location(ctx.checker)
 		if !is_valid_instrumentation_call(e.type) {
 			s := type_to_string(e.type)
@@ -524,7 +536,8 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			)
 			gb_string_free(s)
 		}
-		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) ==
+		   0 {
 			error(
 				e.token,
 				"@(instrumentation_exit) procedures must be declared at the file scope",
@@ -608,10 +621,10 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 	is_foreign := e.Procedure.is_foreign
 	is_export := e.Procedure.is_export
 	if len(ac.linkage) != 0 {
-		if ac.linkage == "internal" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Internal)} else if ac.linkage ==
-		   "strong" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Strong)} else if ac.linkage == "weak" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Weak)} else if ac.linkage ==
-		   "link_once" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_LinkOnce)}
-		if is_foreign && (sync.atomic_load(&e.flags) & EntityFlag_CustomLinkage_Internal) != 0 {
+		if ac.linkage ==
+		   "internal" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Internal)} else if ac.linkage == "strong" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Strong)} else if ac.linkage == "weak" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Weak)} else if ac.linkage == "link_once" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_LinkOnce)}
+		if is_foreign &&
+		   (sync.atomic_load(&e.flags) & EntityFlag_CustomLinkage_Internal) != 0 {
 			error(
 				e.token,
 				"A foreign procedure may not have an \"internal\" linkage",
@@ -1648,7 +1661,8 @@ check_objc_methods :: proc(
 	// NOTE: Any file of the type's package may add methods to it, but only at file scope.
 	if tn.pkg != e.pkg ||
 	   e.scope == nil ||
-	   (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+	   (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) ==
+		   0 {
 		error(
 			e.token,
 			"@(objc_name) attribute may only be applied to procedures at file scope within the same package as the type",
@@ -1928,10 +1942,10 @@ link_name_use_cmp :: proc(a: rawptr, b: rawptr) -> i32 {
 		cmp = 1
 	} else {
 		cmp = i32(
-			libc.memcmp(
+			mem.compare_ptrs(
 				raw_data(x.name),
 				raw_data(y.name),
-				c_types.size_t(min(len(x.name), len(y.name))),
+				min(len(x.name), len(y.name)),
 			),
 		)
 		if cmp == 0 {
@@ -2636,11 +2650,7 @@ check_entity_decl :: proc(
 				type_path := c.type_path
 				untyped := c.untyped
 				offset := int(uintptr(&c.pkg) - uintptr(&c))
-				libc.memset(
-					&c.pkg,
-					0,
-					c_types.size_t(size_of(CheckerContext) - offset),
-				)
+				mem.zero(&c.pkg, size_of(CheckerContext) - offset)
 				add_curr_ast_file(&c, d.scope.file)
 				c.type_path = type_path
 				c.untyped = untyped

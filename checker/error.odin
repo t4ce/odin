@@ -1,8 +1,8 @@
 package checker
 
+import "../host"
 import "base:intrinsics"
 import core_fmt "core:fmt"
-import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -590,7 +590,7 @@ error_va :: proc(pos, end: TokenPos, fmt: cstring, va: []any) {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		os.exit(1)
+		host.api->exit(1)
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -674,7 +674,7 @@ error_no_newline_va :: proc(pos: TokenPos, fmt: cstring, va: []any) {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		os.exit(1)
+		host.api->exit(1)
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -703,7 +703,7 @@ syntax_error_va :: proc(pos, end: TokenPos, fmt: cstring, va: []any) {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		os.exit(1)
+		host.api->exit(1)
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -745,7 +745,7 @@ syntax_error_with_verbose_va :: proc(
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		os.exit(1)
+		host.api->exit(1)
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -864,10 +864,10 @@ compiler_error :: proc(fmt: cstring, args: ..any) {
 		print_all_errors()
 	}
 	text := core_fmt.aprintf(string(fmt), ..args, allocator = heap_allocator())
-	core_fmt.eprintf("Internal Compiler Error: %s\n", text)
+	host.eprintf("Internal Compiler Error: %s\n", text)
 	delete(text, heap_allocator())
 	intrinsics.debug_trap()
-	os.exit(1)
+	host.api->exit(1)
 }
 
 release_held_errors :: proc() {
@@ -893,14 +893,14 @@ release_held_errors :: proc() {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		os.exit(1)
+		host.api->exit(1)
 	}
 }
 exit_with_errors :: proc() {
 	if any_errors() || any_warnings() {
 		print_all_errors()
 	}
-	os.exit(1)
+	host.api->exit(1)
 }
 
 error_article_table := [][2]string {
@@ -1117,7 +1117,7 @@ print_all_errors :: proc() {
 			}
 		}
 	}
-	core_fmt.eprint(strings.to_string(res))
+	host.eprint(strings.to_string(res))
 	errors_already_printed = true
 
 	split_line :: proc(text: string, pos: ^int) -> string {

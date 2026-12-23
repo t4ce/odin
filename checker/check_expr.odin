@@ -1,10 +1,9 @@
 package checker
 
-import "core:c/libc"
+import "../host"
 import "core:fmt"
 import "core:hash"
 import "core:math"
-import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -2302,12 +2301,7 @@ check_assignment :: proc(
 				on := gb_string_length(op_type_str)
 				tn := gb_string_length(type_str)
 				if on == tn &&
-				   libc.strncmp(
-					   cstring(raw_data(op_type_str.buf)),
-					   cstring(raw_data(type_str.buf)),
-					   libc.size_t(on),
-				   ) ==
-					   0 {
+				   string(op_type_str.buf[:on]) == string(type_str.buf[:on]) {
 					op_pkg := get_package_of_type(operand.type)
 					type_pkg := get_package_of_type(type_)
 					if op_pkg != nil {
@@ -9816,10 +9810,10 @@ check_call_arguments_proc_group :: proc(
 	lhs_count := -1
 	variadic_index: i32 = -1
 
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, heap_allocator(), heap_allocator())
-	defer mem.dynamic_arena_destroy(&arena)
-	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+	// Nothing allocated here outlives the call. Passing the outer temporary
+	// allocator makes a nested group take the other scratch arena, so growing
+	// a container of the enclosing group never lands in memory this scope frees.
+	context.temp_allocator, _ = host.scratch_begin(context.temp_allocator)
 
 	positional_operands := make([dynamic]Operand, 0, 0, temporary_allocator())
 	named_operands := make([dynamic]Operand, 0, 0, temporary_allocator())

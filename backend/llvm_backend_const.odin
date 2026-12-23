@@ -382,7 +382,7 @@ lb_source_code_location_global_symbol :: proc(
 	if ids, found := m.location_names[name]; found {
 		for id in ids {
 			if lb_data_images_equal(m.elf_data[id], image) {
-				return {.Data, id, loc.type}
+				return {kind = .Data, id = id, type = loc.type}
 			}
 		}
 	}

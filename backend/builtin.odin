@@ -102,7 +102,7 @@ lb_build_builtin_x86_query :: proc(
 			&m.elf_procs,
 			Elf_Proc{name = name, binding = .Local, out = {code = code}},
 		)
-		lb_add_member(m, name, {.Proc, symbol, helper})
+		lb_add_member(m, name, {kind = .Proc, id = symbol, type = helper})
 	}
 	lb_unlock_symbols(m)
 
@@ -857,94 +857,303 @@ lb_build_builtin_unaligned :: proc(
 	return lb_addr_load(p, dst)
 }
 
-lb_build_builtin_plain_atomic :: proc(
+// Odin's Atomic_Memory_Order and bac.Memory_Order list the orders in the same
+// sequence.
+lb_atomic_memory_order :: proc(arg: ^checker.Ast) -> bac.Memory_Order {
+	order := checker.exact_value_to_i64(
+		checker.type_and_value_of_expr(arg).value,
+	)
+	assert(0 <= order && order <= i64(max(bac.Memory_Order)))
+	return bac.Memory_Order(order)
+}
+
+// The bac atomic nodes take integers only; a float travels as its bits, which
+// is also how LLVM compares the expected value of a compare-exchange.
+lb_atomic_bits_dt :: proc(dt: bac.Node_Datatype) -> bac.Node_Datatype {
+	#partial switch dt {
+	case .F32:
+		return .I32
+	case .F64:
+		return .I64
+	}
+	assert(dt in bac.INT_DTS)
+	return dt
+}
+
+lb_atomic_operand :: proc(
 	p: ^lbProcedure,
-	args: []^checker.Ast,
+	value: lbValue,
+	elem: ^Type,
+) -> bac.Node_ID {
+	value := lb_emit_conv(p, value, elem)
+	if value.node == 0 && value.static_value != nil {
+		value = lb_materialize_static_value(p, value)
+	}
+	assert(value.node != 0 && !value.is_address)
+	dt := lb_scalar_dt(elem)
+	bits := lb_atomic_bits_dt(dt)
+	if bits == dt do return value.node
+	return lb_retain(
+		p,
+		bac.add_un_op(&p.ir, "atomic.bits", .Cast, bits, value.node),
+	)
+}
+
+lb_atomic_result :: proc(
+	p: ^lbProcedure,
+	node: bac.Node_ID,
+	type: ^Type,
+) -> lbValue {
+	node := lb_retain(p, node)
+	dt := lb_scalar_dt(type)
+	if dt != lb_atomic_bits_dt(dt) {
+		node = lb_retain(p, bac.add_un_op(&p.ir, "atomic.value", .Cast, dt, node))
+	}
+	return {node, type, false, nil}
+}
+
+// bac's Read and Write are single accesses of a scalar or a 128-bit vector; an
+// other aggregate would need several, which is how LLVM splits it, but bac has
+// no ordering between the parts. The runtime's SIMD scans read a vector, alone
+// or as the only field of an under-aligned struct.
+lb_build_builtin_volatile :: proc(
+	p: ^lbProcedure,
+	expr: ^checker.Ast,
 	type: ^Type,
 	id: checker.BuiltinProcId,
 ) -> lbValue {
-	ptr := lb_build_expr(p, args[0])
-	if lb_builtin_path_ended(p) do return {}
-	elem := checker.type_deref(ptr.type)
-	addr := lbAddr {
-		node = ptr.node,
-		type = elem,
-	}
-	if id == .BuiltinProc_atomic_load ||
-	   id == .BuiltinProc_atomic_load_explicit {
-		return lb_emit_load(p, addr)
+	args := expr.CallExpr.args
+	elem := checker.type_deref(checker.type_of_expr(args[0]))
+	is_vector := lb_is_volatile_v128(elem)
+	if !is_vector &&
+	   (lb_type_is_address(elem) || checker.type_size_of(elem) == 0) {
+		return lb_unsupported_builtin(p, expr, type, id, .Volatile)
 	}
 
-	arg := lb_build_expr(p, args[1])
+	dst := lb_build_expr(p, args[0])
 	if lb_builtin_path_ended(p) do return {}
-	arg = lb_emit_conv(p, arg, elem)
-	if id == .BuiltinProc_atomic_store ||
-	   id == .BuiltinProc_atomic_store_explicit {
-		lb_emit_store(p, addr, arg)
+	elem = checker.type_deref(dst.type)
+	dt := bac.Node_Datatype.V128 if is_vector else lb_scalar_dt(elem)
+
+	if id == .BuiltinProc_volatile_load {
+		b := lb_current_block(p)
+		value, mem := ssa.make_read(
+			&p.ir,
+			"volatile.load",
+			dt,
+			b.ctrl,
+			b.mem,
+			dst.node,
+		)
+		b.mem = lb_retain(p, mem)
+		value = lb_retain(p, value)
+		if !is_vector do return {value, elem, false, nil}
+
+		slot := lb_add_local_generated(p, elem, false)
+		b = lb_current_block(p)
+		b.mem = lb_retain(
+			p,
+			bac.add_store(&p.ir, "volatile.load", b.ctrl, b.mem, slot.node, value),
+		)
+		return {node = slot.node, type = elem, is_address = true}
+	}
+
+	val := lb_build_expr(p, args[1])
+	if lb_builtin_path_ended(p) do return {}
+	val = lb_emit_conv(p, val, elem)
+	if val.node == 0 && val.static_value != nil {
+		val = lb_materialize_static_value(p, val)
+	}
+	assert(val.node != 0 && val.is_address == is_vector)
+	b := lb_current_block(p)
+	node := val.node
+	if is_vector {
+		node = lb_retain(
+			p,
+			ssa.add_load(&p.ir, "volatile.store", .V128, b.ctrl, b.mem, node),
+		)
+	}
+	b.mem = lb_retain(
+		p,
+		bac.add_write(&p.ir, "volatile.store", b.ctrl, b.mem, dst.node, node),
+	)
+	return {}
+
+	lb_is_volatile_v128 :: proc(type: ^Type) -> bool {
+		t := checker.base_type(type)
+		if t.kind == .Type_Struct && len(t.Struct.fields) == 1 {
+			t = t.Struct.fields[0].type
+		}
+		return lb_is_simd_v128(t) && checker.type_size_of(type) == 16
+	}
+}
+
+lb_build_builtin_atomic :: proc(
+	p: ^lbProcedure,
+	expr: ^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	args := expr.CallExpr.args
+	#partial switch id {
+	case .BuiltinProc_atomic_thread_fence, .BuiltinProc_atomic_signal_fence:
+		if lb_builtin_path_ended(p) do return {}
+		// A signal fence only orders against a handler on the same thread, so
+		// it is a compiler barrier and emits no instruction.
+		order := bac.Memory_Order.Relaxed
+		if id == .BuiltinProc_atomic_thread_fence {
+			order = lb_atomic_memory_order(args[0])
+		}
+		b := lb_current_block(p)
+		b.mem = lb_retain(p, bac.add_fence(&p.ir, "fence", b.ctrl, b.mem, order))
 		return {}
 	}
 
+	// bac has no 16-byte atomics (cmpxchg16b); the checker accepts them only
+	// with cx16.
+	elem := checker.type_deref(checker.type_of_expr(args[0]))
+	if checker.type_size_of(elem) > 8 {
+		return lb_unsupported_builtin(p, expr, type, id, .Atomic)
+	}
+
+	order, failure :=
+		bac.Memory_Order.Sequentially_Consistent,
+		bac.Memory_Order.Sequentially_Consistent
 	#partial switch id {
+	case .BuiltinProc_atomic_load_explicit:
+		order = lb_atomic_memory_order(args[1])
+	case .BuiltinProc_atomic_store_explicit,
+	     .BuiltinProc_atomic_add_explicit,
+	     .BuiltinProc_atomic_sub_explicit,
+	     .BuiltinProc_atomic_and_explicit,
+	     .BuiltinProc_atomic_nand_explicit,
+	     .BuiltinProc_atomic_or_explicit,
+	     .BuiltinProc_atomic_xor_explicit,
+	     .BuiltinProc_atomic_exchange_explicit:
+		order = lb_atomic_memory_order(args[2])
+	case .BuiltinProc_atomic_compare_exchange_strong_explicit,
+	     .BuiltinProc_atomic_compare_exchange_weak_explicit:
+		order = lb_atomic_memory_order(args[3])
+		failure = lb_atomic_memory_order(args[4])
+	}
+
+	dst := lb_build_expr(p, args[0])
+	if lb_builtin_path_ended(p) do return {}
+	elem = checker.type_deref(dst.type)
+	bits := lb_atomic_bits_dt(lb_scalar_dt(elem))
+
+	#partial switch id {
+	case .BuiltinProc_atomic_load, .BuiltinProc_atomic_load_explicit:
+		b := lb_current_block(p)
+		value, mem := ssa.make_atomic_load(
+			&p.ir,
+			"atomic.load",
+			bits,
+			b.ctrl,
+			b.mem,
+			dst.node,
+			order,
+		)
+		b.mem = lb_retain(p, mem)
+		return lb_atomic_result(p, value, elem)
+
+	case .BuiltinProc_atomic_store, .BuiltinProc_atomic_store_explicit:
+		val := lb_build_expr(p, args[1])
+		if lb_builtin_path_ended(p) do return {}
+		node := lb_atomic_operand(p, val, elem)
+		b := lb_current_block(p)
+		b.mem = lb_retain(
+			p,
+			bac.add_atomic_store(
+				&p.ir,
+				"atomic.store",
+				b.ctrl,
+				b.mem,
+				dst.node,
+				node,
+				order,
+			),
+		)
+		return {}
+
 	case .BuiltinProc_atomic_compare_exchange_strong,
 	     .BuiltinProc_atomic_compare_exchange_strong_explicit,
 	     .BuiltinProc_atomic_compare_exchange_weak,
 	     .BuiltinProc_atomic_compare_exchange_weak_explicit:
-		replacement := lb_build_expr(p, args[2])
+		old_value := lb_build_expr(p, args[1])
 		if lb_builtin_path_ended(p) do return {}
-		replacement = lb_emit_conv(p, replacement, elem)
-		previous := lb_emit_load(p, addr)
-		// LLVM only compares integers and pointers, so a float is compared by its bits, as C does.
-		bits_type := lb_builtin_unsigned_type(checker.type_size_of(elem))
-		a := lb_emit_transmute(p, previous, bits_type)
-		b := lb_emit_transmute(p, arg, bits_type)
-		ok := lb_emit_comp(p, checker.Token_CmpEq, a, b)
-
-		store := lb_create_block(p, "cmpxchg.store")
-		done := lb_create_block(p, "cmpxchg.done")
-		lb_emit_if(p, ok, store, done)
-		lb_start_block(p, store)
-		lb_emit_store(p, addr, replacement)
-		lb_emit_jump(p, done)
-		lb_start_block(p, done)
-		if !checker.is_type_tuple(type) do return previous
+		new_value := lb_build_expr(p, args[2])
+		if lb_builtin_path_ended(p) do return {}
+		expected := lb_atomic_operand(p, old_value, elem)
+		desired := lb_atomic_operand(p, new_value, elem)
+		// bac's compare-exchange does not fail spuriously, which is a valid weak
+		// compare-exchange as well.
+		b := lb_current_block(p)
+		previous, mem := ssa.make_atomic_cas(
+			&p.ir,
+			"atomic.cas",
+			b.ctrl,
+			b.mem,
+			dst.node,
+			expected,
+			desired,
+			order,
+			failure,
+		)
+		b.mem = lb_retain(p, mem)
+		result := lb_atomic_result(p, previous, elem)
+		if !checker.is_type_tuple(type) do return result
+		ok := lbValue {
+			lb_retain(
+				p,
+				bac.add_bin_op(&p.ir, "atomic.ok", .Eq, .I8, previous, expected),
+			),
+			checker.t_bool,
+			false,
+			nil,
+		}
 		fields := [2]lbValue {
-			previous,
+			result,
 			lb_emit_conv(p, ok, type.Tuple.variables[1].type),
 		}
 		return lb_build_struct_value(p, type, raw_data(fields[:]), len(fields))
 	}
 
-	previous := lb_emit_load(p, addr)
-	op: checker.TokenKind
+	op: bac.Atomic_Op
 	#partial switch id {
 	case .BuiltinProc_atomic_add, .BuiltinProc_atomic_add_explicit:
-		op = checker.Token_Add
+		op = .Add
 	case .BuiltinProc_atomic_sub, .BuiltinProc_atomic_sub_explicit:
-		op = checker.Token_Sub
-	case .BuiltinProc_atomic_and,
-	     .BuiltinProc_atomic_and_explicit,
-	     .BuiltinProc_atomic_nand,
-	     .BuiltinProc_atomic_nand_explicit:
-		op = checker.Token_And
+		op = .Sub
+	case .BuiltinProc_atomic_and, .BuiltinProc_atomic_and_explicit:
+		op = .And
+	case .BuiltinProc_atomic_nand, .BuiltinProc_atomic_nand_explicit:
+		op = .Nand
 	case .BuiltinProc_atomic_or, .BuiltinProc_atomic_or_explicit:
-		op = checker.Token_Or
+		op = .Or
 	case .BuiltinProc_atomic_xor, .BuiltinProc_atomic_xor_explicit:
-		op = checker.Token_Xor
+		op = .Xor
 	case .BuiltinProc_atomic_exchange, .BuiltinProc_atomic_exchange_explicit:
-		lb_emit_store(p, addr, arg)
-		return previous
+		op = .Exchange
 	case:
-		panic("invalid plain atomic operation")
+		panic("invalid atomic operation")
 	}
-	// Bit-set arithmetic has Odin-specific + and - rules, unlike the atomic operations.
-	bits_type := lb_builtin_unsigned_type(checker.type_size_of(elem))
-	a := lb_emit_transmute(p, previous, bits_type)
-	b := lb_emit_transmute(p, arg, bits_type)
-	next := lb_emit_arith(p, op, a, b, bits_type)
-	if id == .BuiltinProc_atomic_nand ||
-	   id == .BuiltinProc_atomic_nand_explicit {
-		next = lb_emit_unary_arith(p, checker.Token_Xor, next, bits_type)
-	}
-	lb_emit_store(p, addr, lb_emit_transmute(p, next, elem))
-	return previous
+	// Only exchange accepts a float; for a bit_set the operations act on the
+	// underlying integer, not with Odin's set + and -.
+	val := lb_build_expr(p, args[1])
+	if lb_builtin_path_ended(p) do return {}
+	node := lb_atomic_operand(p, val, elem)
+	b := lb_current_block(p)
+	previous, mem := ssa.make_atomic_rmw(
+		&p.ir,
+		"atomic.rmw",
+		op,
+		b.ctrl,
+		b.mem,
+		dst.node,
+		node,
+		order,
+	)
+	b.mem = lb_retain(p, mem)
+	return lb_atomic_result(p, previous, type)
 }

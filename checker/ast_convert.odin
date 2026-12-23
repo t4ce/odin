@@ -1,7 +1,7 @@
 package checker
 
-import "core:odin/ast"
-import ts "core:odin/tokenizer"
+import "../vendored/odin/ast"
+import ts "../vendored/odin/tokenizer"
 import "core:sync"
 
 @(private = "file")

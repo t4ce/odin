@@ -4,12 +4,10 @@ import odin_parser "../parser"
 import "core:fmt"
 import "core:math/bits"
 import "core:mem"
-import odin_ast "core:odin/ast"
-import odin_tokenizer "core:odin/tokenizer"
-import "core:os"
+import odin_ast "../vendored/odin/ast"
+import odin_tokenizer "../vendored/odin/tokenizer"
 import "core:strings"
 import "core:sync"
-import "core:sys/linux"
 import "core:unicode/utf8"
 
 g_parsing_done: bool
@@ -2141,9 +2139,8 @@ package_identity_key :: proc(a: mem.Allocator, path: string) -> string {
 	is_dir: bool
 	if confine_open(path, CONFINE_ANY, &h, &is_dir) == Confine_Ok {
 		defer confine_close(h)
-		st: linux.Stat
-		if linux.fstat(h, &st) == .NONE {
-			id := [3]u64{u64(st.dev), u64(st.ino), 0}
+		if dev, ino, ok := confine_identity(h); ok {
+			id := [3]u64{dev, ino, 0}
 			b := make([]u8, 1 + size_of(id), a)
 			b[0] = 'i'
 			copy(b[1:], mem.any_to_bytes(id))
@@ -2549,6 +2546,10 @@ path_in_sandbox :: proc(fullpath: string, scope: int) -> bool {
 path_init_sandbox :: proc(init_fullpath: string) -> bool {
 	if len(build_context.sandbox_roots) == 0 {
 		return true
+	}
+	when !CONFINE {
+		error(TokenPos{}, "-sandbox-root is not supported on this target\n")
+		return false
 	}
 	for root in build_context.sandbox_roots {
 		if !confine_add_root(root, true) {
@@ -3849,7 +3850,7 @@ parse_packages :: proc(p: ^Parser, init_filename: string) -> ParseFileError {
 		init_filename,
 		nil,
 	)
-	if !os.is_directory(init_fullpath) &&
+	if !path_is_directory(init_fullpath) &&
 	   !strings.has_suffix(init_fullpath, ".odin") {
 		error(
 			TokenPos{},
@@ -3902,7 +3903,7 @@ parse_packages :: proc(p: ^Parser, init_filename: string) -> ParseFileError {
 
 		for path in build_context.extra_packages {
 			fullpath := path_spelled_existing(permanent_allocator(), path, nil)
-			if !os.is_directory(fullpath) && !strings.has_suffix(fullpath, ".odin") {
+			if !path_is_directory(fullpath) && !strings.has_suffix(fullpath, ".odin") {
 				error(
 					TokenPos{},
 					"Expected either a directory or a .odin file, got '%s'\n",

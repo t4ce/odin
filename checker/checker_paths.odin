@@ -1,7 +1,7 @@
 package checker
 
+import "../host"
 import "core:strings"
-import "core:sys/posix"
 
 path_last_element_spelled :: proc(s: string) -> string {
 	s := s
@@ -34,10 +34,16 @@ path_to_full_path :: proc(a: Allocator, path: string) -> string {
 	result := path_to_fullpath(a, path, &ok)
 	if ok || (len(path) > 0 && path[0] == '/') {return result}
 	delete(result, a)
-	buf: [4096]u8
-	cwd := posix.getcwd(raw_data(buf[:]), len(buf))
-	if cwd == nil {return ""}
-	return strings.concatenate({string(cwd), "/", path}, a)
+	cwd, cwd_ok := host.api->cwd(heap_allocator())
+	if !cwd_ok {return ""}
+	defer delete(cwd, heap_allocator())
+	return strings.concatenate({cwd, "/", path}, a)
+}
+
+// Follows symlinks, like os.is_directory.
+path_is_directory :: proc(path: string) -> bool {
+	st, err := host.api->stat(path)
+	return err == .None && st.is_dir
 }
 
 path_extension :: proc(str: string) -> string {

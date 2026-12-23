@@ -5,12 +5,10 @@ import "core:fmt"
 import "core:hash"
 import "core:math"
 import "core:math/bits"
-import odin_tokenizer "core:odin/tokenizer"
+import odin_tokenizer "../vendored/odin/tokenizer"
 import "core:slice"
 import "core:strings"
 import "core:sync"
-import "core:thread"
-
 builtin_type_is_procs: [BuiltinProc__type_simple_boolean_end -
 BuiltinProc__type_simple_boolean_begin]BuiltinTypeIsProc = {
 	nil, // BuiltinProc__type_simple_boolean_begin
@@ -3416,7 +3414,7 @@ load_directory_prefetch :: proc(info: ^CheckerInfo, list: []FileInfo) {
 	sync.atomic_add(&job.refs, 1) // NOTE(bill): kept until every file is done
 	load_directory_prefetch_run(job)
 	for sync.atomic_load(&job.done) < count {
-		thread.yield()
+		sync.cpu_relax()
 	}
 	if sync.atomic_sub(&job.refs, 1) == 1 {
 		delete(job.files)

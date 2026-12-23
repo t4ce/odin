@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "../host"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
@@ -256,7 +257,11 @@ lb_emit_symbol_value :: proc(p: ^lbProcedure, symbol: lbSymbol) -> lbValue {
 		node := bac.add_proc_addr(&p.ir, "proc", symbol.id)
 		return {lb_retain(p, node), symbol.type, false, nil}
 	case .Data:
-		global := bac.add_global(&p.ir, "global", symbol.id)
+		global := bac.add_global(
+			&p.ir,
+			"global",
+			{idx = symbol.id, thread_local = symbol.thread_local},
+		)
 		node := bac.add_global_addr(&p.ir, "address", global)
 		return {
 			lb_retain(p, node),
@@ -2142,7 +2147,7 @@ lb_emit_call :: proc(
 	imported := false,
 ) -> lbValue {
 	b := lb_current_block(p)
-	context.allocator, _ = arna.scrath(p.allocator)
+	context.allocator, _ = host.scratch_begin(p.allocator)
 	regs := make([dynamic]bac.Node_ID, 0, bac.CALL_PREFIX + len(args))
 	spills := make([dynamic]bac.Node_ID, 0, len(args))
 	append(&regs, b.ctrl, b.mem, bac.find_or_create_node(&p.ir, .Sym))
@@ -2222,7 +2227,7 @@ lb_emit_proc_code :: proc(
 	mode: bac.Regalloc_Mode,
 ) -> bac.Codegen_Output {
 	assert(p.finished && p.ir.node_spec == &ssa.SPEC)
-	context.allocator, _ = arna.scrath(p.allocator)
+	context.allocator, _ = host.scratch_begin(p.allocator)
 	p.ir.node_spec = &amd64.SPEC
 	bac.apply_peeps({prc = &p.ir})
 	bac.compact(&p.ir)

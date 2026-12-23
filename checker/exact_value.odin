@@ -1,11 +1,12 @@
 package checker
 
-import "core:c/libc"
 import "core:fmt"
 import "core:hash"
 import "core:math"
 import "core:math/big"
 import "core:mem"
+import "core:strconv"
+import "core:strings"
 import "core:unicode/utf8"
 
 hash_exact_value :: proc(v: ExactValue) -> uintptr {
@@ -265,9 +266,8 @@ float_from_string :: proc(string: string, success: ^bool = nil) -> f64 {
 			n += 1
 		}
 		data[n] = 0
-		end_ptr: [^]libc.char
-		f := libc.strtod(cstring(raw_data(data)), &end_ptr)
-		if success != nil {success^ = end_ptr[0] == 0}
+		f, nr, _ := strconv.parse_f64_prefix(strings.string_from_ptr(raw_data(data), n))
+		if success != nil {success^ = nr == n}
 		return f
 	}
 	n := 0
@@ -279,9 +279,8 @@ float_from_string :: proc(string: string, success: ^bool = nil) -> f64 {
 		n += 1
 	}
 	data[n] = 0
-	end_ptr: [^]libc.char
-	f := libc.strtod(cstring(raw_data(data)), &end_ptr)
-	if success != nil {success^ = end_ptr[0] == 0}
+	f, nr, _ := strconv.parse_f64_prefix(strings.string_from_ptr(raw_data(data), n))
+	if success != nil {success^ = nr == n}
 	return f
 	/*
 	isize i = 0;
@@ -891,7 +890,7 @@ exact_binary_operator_value :: proc(
 				big_int_mul(&c, a, b)
 			case Token_Quo:
 				return exact_value_float(
-					libc.fmod(big_int_to_f64(a), big_int_to_f64(b)),
+					math.mod(big_int_to_f64(a), big_int_to_f64(b)),
 				)
 			case Token_QuoEq:
 				big_int_quo(&c, a, b) // NOTE(bill): Integer division
@@ -1276,13 +1275,13 @@ compare_exact_values :: proc(op: TokenKind, x, y: ExactValue) -> bool {
 			return(
 				a.len == b.len &&
 				(a.len == 0 ||
-						libc.memcmp(a.text, b.text, uint(a.len * size_of(u16))) == 0) \
+						mem.compare_ptrs(a.text, b.text, a.len * size_of(u16)) == 0) \
 			)
 		case Token_NotEq:
 			return(
 				!(a.len == b.len &&
 					(a.len == 0 ||
-							libc.memcmp(a.text, b.text, uint(a.len * size_of(u16))) == 0)) \
+							mem.compare_ptrs(a.text, b.text, a.len * size_of(u16)) == 0)) \
 			)
 		case Token_Lt:
 			return compare_text(a.text, a.len, b.text, b.len, size_of(u16)) < 0
@@ -1343,7 +1342,7 @@ compare_exact_values :: proc(op: TokenKind, x, y: ExactValue) -> bool {
 		if a == b {return i32(alen - blen)}
 		if a == nil {return -1}
 		if b == nil {return 1}
-		res := libc.memcmp(a, b, uint(min(alen, blen) * width))
+		res := i32(mem.compare_ptrs(a, b, min(alen, blen) * width))
 		if res == 0 {res = i32(alen - blen)}
 		return res
 	}

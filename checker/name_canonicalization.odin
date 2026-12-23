@@ -1,5 +1,6 @@
 package checker
 
+import "../host"
 import core_fmt "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -735,7 +736,7 @@ write_canonical_entity_name :: proc(w: ^TypeWriter, e: ^Entity) {
 			if e.kind == Entity_TypeName {
 				break prefix
 			}
-			core_fmt.eprintf(
+			host.eprintf(
 				"%s WEIRD ENTITY TYPE %s %d %p\n",
 				token_pos_to_string(e.token.pos),
 				strings.to_string(type_to_string(e.type)),
@@ -798,24 +799,24 @@ write_canonical_entity_name :: proc(w: ^TypeWriter, e: ^Entity) {
 
 	print_scope_flags :: proc(s: ^Scope) {
 		if (sync.atomic_load(&s.flags) & ScopeFlag_Pkg) !=
-		   0 {core_fmt.eprint("Pkg ")}
+		   0 {host.eprint("Pkg ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_Builtin) !=
-		   0 {core_fmt.eprint("Builtin ")}
+		   0 {host.eprint("Builtin ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_Global) !=
-		   0 {core_fmt.eprint("Global ")}
+		   0 {host.eprint("Global ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_File) !=
-		   0 {core_fmt.eprint("File ")}
+		   0 {host.eprint("File ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_Init) !=
-		   0 {core_fmt.eprint("Init ")}
+		   0 {host.eprint("Init ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_Proc) !=
-		   0 {core_fmt.eprint("Proc ")}
+		   0 {host.eprint("Proc ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_Type) !=
-		   0 {core_fmt.eprint("Type ")}
+		   0 {host.eprint("Type ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_HasBeenImported) !=
-		   0 {core_fmt.eprint("HasBeenImported ")}
+		   0 {host.eprint("HasBeenImported ")}
 		if (sync.atomic_load(&s.flags) & ScopeFlag_ContextDefined) !=
-		   0 {core_fmt.eprint("ContextDefined ")}
-		core_fmt.eprint("\n")
+		   0 {host.eprint("ContextDefined ")}
+		host.eprint("\n")
 	}
 }
 

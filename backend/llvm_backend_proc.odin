@@ -222,7 +222,11 @@ lb_create_procedure :: proc(
 	sync.atomic_store(&entity.code_gen_module, cast(^checker.lbModule)m)
 	if p := lb_lookup_procedure(m, name); p != nil {
 		sync.atomic_store(&entity.code_gen_procedure, cast(^checker.lbProcedure)p)
-		lb_add_entity_symbol(m, entity, {p.value.kind, p.value.id, entity.type})
+		lb_add_entity_symbol(
+			m,
+			entity,
+			{kind = p.value.kind, id = p.value.id, type = entity.type},
+		)
 		if ignore_body || is_foreign || p.body != nil do return p
 	} else if is_foreign && entity.Procedure.foreign_library != nil {
 		lb_add_foreign_library_path(m, entity.Procedure.foreign_library)
@@ -285,7 +289,7 @@ lb_create_dummy_procedure :: proc(
 	p.children.allocator = m.allocator
 	p.type = type
 	p.name = link_name
-	p.value = {.Proc, u32(len(m.elf_procs)), type}
+	p.value = {kind = .Proc, id = u32(len(m.elf_procs)), type = type}
 	p.abi_function_type = new(lbFunctionType)
 	p.abi_function_type^ = lb_abi_function_type(type, m.allocator, m)
 	m.elf_procs.allocator = m.allocator
@@ -1233,10 +1237,9 @@ lb_build_builtin_proc :: proc(
 	case .BuiltinProc_unaligned_load, .BuiltinProc_unaligned_store:
 		return lb_build_builtin_unaligned(p, expr, id)
 
-	case .BuiltinProc_atomic_thread_fence, .BuiltinProc_atomic_signal_fence:
-		if p.module.gen != nil && p.module.gen.plain_atomics do return {}
-		return lb_unsupported_builtin(p, expr, tv.type, id, .Atomic_Fence)
-	case .BuiltinProc_atomic_load,
+	case .BuiltinProc_atomic_thread_fence,
+	     .BuiltinProc_atomic_signal_fence,
+	     .BuiltinProc_atomic_load,
 	     .BuiltinProc_atomic_load_explicit,
 	     .BuiltinProc_atomic_store,
 	     .BuiltinProc_atomic_store_explicit,
@@ -1258,10 +1261,7 @@ lb_build_builtin_proc :: proc(
 	     .BuiltinProc_atomic_compare_exchange_strong_explicit,
 	     .BuiltinProc_atomic_compare_exchange_weak,
 	     .BuiltinProc_atomic_compare_exchange_weak_explicit:
-		if p.module.gen == nil || !p.module.gen.plain_atomics {
-			return lb_unsupported_builtin(p, expr, tv.type, id, .Atomic)
-		}
-		return lb_build_builtin_plain_atomic(p, args, tv.type, id)
+		return lb_build_builtin_atomic(p, expr, tv.type, id)
 
 	case .BuiltinProc_type_equal_proc:
 		symbol := lb_equal_proc_for_type(p.module, checker.type_of_expr(args[0]))
@@ -1381,9 +1381,9 @@ lb_build_builtin_proc :: proc(
 	     .BuiltinProc_wasm_memory_atomic_wait32,
 	     .BuiltinProc_wasm_memory_atomic_notify32:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Wasm_Intrinsic)
-	case .BuiltinProc_volatile_load,
-	     .BuiltinProc_volatile_store,
-	     .BuiltinProc_mem_zero_volatile:
+	case .BuiltinProc_volatile_load, .BuiltinProc_volatile_store:
+		return lb_build_builtin_volatile(p, expr, tv.type, id)
+	case .BuiltinProc_mem_zero_volatile:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Volatile)
 	case .BuiltinProc_non_temporal_load, .BuiltinProc_non_temporal_store:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Non_Temporal)

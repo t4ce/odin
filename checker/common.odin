@@ -1,10 +1,10 @@
 package checker
 
+import "../host"
 import jobs "../pool"
-import "base:runtime"
+import "../vendored/odin-son/utils/arna"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -13,7 +13,7 @@ import "core:unicode/utf8"
 // common_memory.cpp:605-611
 permanent_allocator :: jobs.permanent_allocator
 temporary_allocator :: proc() -> Allocator {return context.temp_allocator}
-heap_allocator :: runtime.heap_allocator
+heap_allocator :: proc() -> Allocator {return host.api.allocator}
 
 permanent_alloc_item :: proc($T: typeid) -> ^T {
 	p, err := new(T, permanent_allocator())
@@ -502,22 +502,22 @@ STRING_INTERNER_MUTEX_STRIPE_COUNT :: 1024
 STRING_INTERNER_MUTEX_STRIPE_MASK :: STRING_INTERNER_MUTEX_STRIPE_COUNT - 1
 STRING_INTERNER_THREAD_LOCAL_SIZE :: 2 * 1024 * 1024
 STRING_INTERN_CACHE_LINE :: 2 * GB_CACHE_LINE_SIZE
-StringInternCell :: struct #align(GB_CACHE_LINE_SIZE) {
+StringInternCell :: struct #align (GB_CACHE_LINE_SIZE) {
 	hashes:  [STRING_INTERNER_CELL_WIDTH]u32,
 	offsets: [STRING_INTERNER_CELL_WIDTH]InternedString,
 	next:    ^StringInternCell,
 }
-PaddedMutex :: struct #align(STRING_INTERN_CACHE_LINE) {
+PaddedMutex :: struct #align (STRING_INTERN_CACHE_LINE) {
 	m: BlockingMutex,
 }
-PaddedI64 :: struct #align(STRING_INTERN_CACHE_LINE) {
+PaddedI64 :: struct #align (STRING_INTERN_CACHE_LINE) {
 	value: i64,
 }
 StringInterner :: struct {
 	cells:       [^]StringInternCell,
 	cell_mask:   u64,
 	mutexes:     [STRING_INTERNER_MUTEX_STRIPE_COUNT]PaddedMutex,
-	arena:       StaticArena,
+	arena:       arna.Allocator,
 	arena_mutex: PaddedMutex,
 	track_count: bool,
 	count:       PaddedI64,
@@ -533,70 +533,40 @@ StringInternerThreadLocalArena :: struct {
 @(private, thread_local)
 g_interner_arena: StringInternerThreadLocalArena
 
-// common_memory.cpp:140-189
-StaticArena :: struct {
-	data:              [^]byte,
-	used:              int,
-	committed:         int,
-	reserved:          int,
-	commit_block_size: int,
-}
-STATIC_ARENA_DEFAULT_COMMIT_BLOCK_SIZE :: 8 << 20
+// common_memory.cpp:140-189. One contiguous reservation: interned strings are
+// u32 offsets from the interner, which lives at its start.
+STRING_INTERNER_ARENA_RESERVE :: 1 << 30
 
 @(private)
-static_arena_init :: proc(arena: ^StaticArena, reserve_size, commit_block_size: int) {
-	assert(reserve_size > 0 && (reserve_size & (reserve_size - 1)) == 0)
-	assert(commit_block_size > 0 && (commit_block_size & (commit_block_size - 1)) == 0)
-	assert(commit_block_size <= reserve_size)
-	data, err := virtual.reserve(uint(reserve_size))
+static_arena_alloc :: proc(arena: ^arna.Allocator, size, alignment: int) -> rawptr {
+	data, err := arna.alloc(arena, uint(size), uint(alignment))
 	shim_alloc_assert(err)
-	arena.data = raw_data(data)
-	arena.reserved = reserve_size
-	arena.commit_block_size = commit_block_size
-}
-
-@(private)
-static_arena_commit_memory :: proc(arena: ^StaticArena, amount: int) {
-	blocks := (amount + arena.commit_block_size - 1) / arena.commit_block_size
-	total_amount := blocks * arena.commit_block_size
-	if total_amount > arena.reserved - arena.committed {
-		total_amount = arena.reserved - arena.committed
-	}
-	err := virtual.commit(&arena.data[arena.committed], uint(total_amount))
-	shim_alloc_assert(err)
-	arena.committed += total_amount
-}
-
-@(private)
-static_arena_alloc :: proc(arena: ^StaticArena, size, alignment: int) -> rawptr {
-	assert(alignment > 0 && (alignment & (alignment - 1)) == 0)
-	size := int(align_formula(i64(size), i64(alignment)))
-	curr := uintptr(arena.data) + uintptr(arena.used)
-	curr = uintptr(align_formula(i64(curr), i64(alignment)))
-	end := curr + uintptr(size)
-	used := int(end - uintptr(arena.data))
-	if used > arena.committed {
-		needed := used - arena.committed
-		static_arena_commit_memory(arena, needed)
-	}
-	assert(used <= arena.committed, "out of memory for the static arena")
-	arena.used = used
-	return rawptr(curr)
+	return raw_data(data)
 }
 
 // string_interner.cpp:60-99
 init_string_interner :: proc() {
-	arena: StaticArena
-	static_arena_init(&arena, 1 << 30, STATIC_ARENA_DEFAULT_COMMIT_BLOCK_SIZE)
-	interner := (^StringInterner)(static_arena_alloc(&arena, size_of(StringInterner), STRING_INTERN_CACHE_LINE))
+	arena: arna.Allocator
+	shim_alloc_assert(host.arena_init(&arena, STRING_INTERNER_ARENA_RESERVE))
+	interner := (^StringInterner)(
+		static_arena_alloc(
+			&arena,
+			size_of(StringInterner),
+			STRING_INTERN_CACHE_LINE,
+		),
+	)
 	interner.arena = arena
 
 	cell_size :: 1 << 16 // TODO(bill): is this AMD64 specific or does this also improve things on ARM64 too?
 	cell_mask :: cell_size - 1
 	interner.cell_mask = cell_mask
-	interner.cells = ([^]StringInternCell)(static_arena_alloc(
-		&interner.arena, cell_size * size_of(StringInternCell), STRING_INTERN_CACHE_LINE,
-	))
+	interner.cells = ([^]StringInternCell)(
+		static_arena_alloc(
+			&interner.arena,
+			cell_size * size_of(StringInternCell),
+			STRING_INTERN_CACHE_LINE,
+		),
+	)
 	interner.track_count = false
 
 	g_string_interner = interner
@@ -683,7 +653,13 @@ string_interner_insert :: proc(
 	}
 
 	data_to_allocate := 4 + len(str) + 1
-	data := ([^]byte)(string_interner_thread_local_arena_alloc(&g_interner_arena, data_to_allocate, 8))
+	data := ([^]byte)(
+		string_interner_thread_local_arena_alloc(
+			&g_interner_arena,
+			data_to_allocate,
+			8,
+		),
+	)
 	str_len := u32(len(str))
 	(^u32)(data)^ = str_len
 	copy(data[4:4 + str_len], str)
@@ -699,9 +675,13 @@ string_interner_insert :: proc(
 		}
 	}
 
-	new_cell := (^StringInternCell)(string_interner_thread_local_arena_alloc(
-		&g_interner_arena, size_of(StringInternCell), align_of(StringInternCell),
-	))
+	new_cell := (^StringInternCell)(
+		string_interner_thread_local_arena_alloc(
+			&g_interner_arena,
+			size_of(StringInternCell),
+			align_of(StringInternCell),
+		),
+	)
 	new_cell.offsets[0] = offset
 	sync.atomic_store_explicit(&new_cell.hashes[0], hash, .Relaxed)
 	sync.atomic_store_explicit(&load_cell.next, new_cell, .Release)
@@ -721,13 +701,22 @@ string_intern_string :: proc(str: string, hash_: ^u32 = nil) -> string {
 
 // string_interner.cpp:217-233
 @(private)
-string_interner_thread_local_arena_alloc :: proc(tl_arena: ^StringInternerThreadLocalArena, size, alignment: int) -> rawptr {
+string_interner_thread_local_arena_alloc :: proc(
+	tl_arena: ^StringInternerThreadLocalArena,
+	size, alignment: int,
+) -> rawptr {
 	if tl_arena.data == nil do tl_arena.cursor = STRING_INTERNER_THREAD_LOCAL_SIZE
 	new_head := int(align_formula(i64(tl_arena.cursor), i64(alignment)))
 	cursor := new_head + size
 	if cursor > STRING_INTERNER_THREAD_LOCAL_SIZE {
 		mutex_lock(&g_string_interner.arena_mutex.m)
-		tl_arena.data = ([^]byte)(static_arena_alloc(&g_string_interner.arena, STRING_INTERNER_THREAD_LOCAL_SIZE, 4096))
+		tl_arena.data = ([^]byte)(
+			static_arena_alloc(
+				&g_string_interner.arena,
+				STRING_INTERNER_THREAD_LOCAL_SIZE,
+				4096,
+			),
+		)
 		tl_arena.cursor = 0
 		mutex_unlock(&g_string_interner.arena_mutex.m)
 		return string_interner_thread_local_arena_alloc(tl_arena, size, alignment)
@@ -1023,7 +1012,10 @@ mpmc_allocator :: proc() -> Allocator {
 }
 
 @(private)
-mpmc_internal_init_indices :: proc(indices: []MPMCQueueAtomicIdx, offset, size: i32) {
+mpmc_internal_init_indices :: proc(
+	indices: []MPMCQueueAtomicIdx,
+	offset, size: i32,
+) {
 	assert(offset % 8 == 0)
 	assert(size % 8 == 0)
 	// NOTE(bill): pretend it's not atomic for performance
@@ -1067,12 +1059,24 @@ mpmc_internal_grow :: proc(q: ^MPMCQueue($T)) -> bool {
 	defer mutex_unlock(&q.mutex)
 	old_size := q.mask + 1
 	new_size := old_size * 2
-	nodes, nodes_err := mem.resize(raw_data(q.nodes), int(old_size) * size_of(T), int(new_size) * size_of(T), align_of(T), a)
+	nodes, nodes_err := mem.resize(
+		raw_data(q.nodes),
+		int(old_size) * size_of(T),
+		int(new_size) * size_of(T),
+		align_of(T),
+		a,
+	)
 	if nodes_err != nil {
 		fmt.panicf("Unable to resize enqueue: %d -> %d", old_size, new_size)
 	}
 	q.nodes = ([^]T)(nodes)[:new_size]
-	indices, indices_err := mem.resize(raw_data(q.indices), int(old_size) * size_of(MPMCQueueAtomicIdx), int(new_size) * size_of(MPMCQueueAtomicIdx), align_of(MPMCQueueAtomicIdx), a)
+	indices, indices_err := mem.resize(
+		raw_data(q.indices),
+		int(old_size) * size_of(MPMCQueueAtomicIdx),
+		int(new_size) * size_of(MPMCQueueAtomicIdx),
+		align_of(MPMCQueueAtomicIdx),
+		a,
+	)
 	if indices_err != nil {
 		fmt.panicf("Unable to resize enqueue: %d -> %d", old_size, new_size)
 	}
@@ -1096,7 +1100,11 @@ mpmc_enqueue :: proc(q: ^MPMCQueue($T), data: T) -> i32 {
 
 		if diff == 0 {
 			next_head_idx := head_idx + 1
-			prev, ok := sync.atomic_compare_exchange_weak(&q.head_idx, head_idx, next_head_idx)
+			prev, ok := sync.atomic_compare_exchange_weak(
+				&q.head_idx,
+				head_idx,
+				next_head_idx,
+			)
 			if ok {
 				node^ = data
 				sync.atomic_store_explicit(node_idx_ptr, next_head_idx, .Release)
@@ -1124,10 +1132,18 @@ mpmc_dequeue :: proc(q: ^MPMCQueue($T), data_: ^T) -> bool {
 
 		if diff == 0 {
 			next_tail_idx := tail_idx + 1
-			prev, ok := sync.atomic_compare_exchange_weak(&q.tail_idx, tail_idx, next_tail_idx)
+			prev, ok := sync.atomic_compare_exchange_weak(
+				&q.tail_idx,
+				tail_idx,
+				next_tail_idx,
+			)
 			if ok {
 				if data_ != nil do data_^ = node_ptr^
-				sync.atomic_store_explicit(node_idx_ptr, tail_idx + q.mask + 1, .Release)
+				sync.atomic_store_explicit(
+					node_idx_ptr,
+					tail_idx + q.mask + 1,
+					.Release,
+				)
 				sync.atomic_sub_explicit(&q.count, 1, .Release)
 				return true
 			}
@@ -1164,7 +1180,7 @@ thread_pool_init :: proc(
 	worker_count: int,
 	worker_name: string,
 ) {
-	// The driver counts the calling worker in its thread budget.
+	// -thread-count counts the main thread, which is thread 0 of the pool.
 	jobs.thread_pool_init(pool, worker_count - 1, worker_name)
 }
 

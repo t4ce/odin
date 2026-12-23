@@ -1,18 +1,16 @@
 package backend
 
+import "../host"
 import "../checker"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
-import "core:fmt"
 import "core:mem"
-import "core:os"
 import "core:slice"
 import jobs "../pool"
 import "core:container/priority_queue"
 import "core:sync"
-import "core:time"
 
 lbInlineProc :: struct {
 	stencil:    bac.Stencil,
@@ -58,10 +56,10 @@ lb_mount_writable_stencil :: proc(
 }
 
 lb_inline_and_optimize :: proc(m: ^lbModule) {
-	context.allocator, _ = arna.scrath(m.allocator)
+	context.allocator, _ = host.scratch_begin(m.allocator)
 	pool := m.backend_pool
-	begin: time.Tick
-	if pool.profile do begin = time.tick_now()
+	begin: host.Tick
+	if pool.profile do begin = host.tick_now()
 
 	Component :: struct {
 		members: []u32,
@@ -83,41 +81,40 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 	}
 	Inline_Stats :: struct {
 		count, bytes_delta, peak_delta: int,
-		emit_elapsed, emit_longest:     time.Duration,
+		emit_elapsed, emit_longest:     host.Duration,
 		emit_longest_id:                int,
 	}
 	Inline_Work :: struct {
 		m:                            ^lbModule,
 		graph:                        Call_Graph,
 		queue:                        lbReadyQueue,
-		remaining:                    []int,
 		stats:                        []Inline_Stats,
 		parallel:                     bool,
 		count:                        int,
 		stencil_count, stencil_bytes: int,
 		largest_weight:               int,
-		stage_begin:                  time.Tick,
+		stage_begin:                  host.Tick,
 	}
 	work := Inline_Work{
 		m        = m,
 		stats    = make([]Inline_Stats, pool.threads),
 		parallel = len(pool.workers) != 0,
 	}
-	jobs.serial(pool.threads, build_graph, &work)
+	build_graph(&work)
 	if pool.profile {
-		pool.timing.call_graph = time.tick_since(begin)
-		begin = time.tick_now()
+		pool.timing.call_graph = host.tick_since(begin)
+		begin = host.tick_now()
 	}
 	work.stage_begin = begin
-	jobs.run(pool.threads, run_stage, &work)
+	lb_backend_run_stage(pool, run_stage, &work)
 	assert(work.queue.finished == work.count)
 	if pool.profile {
-		pool.timing.inline = time.tick_since(begin)
-		begin = time.tick_now()
+		pool.timing.inline = host.tick_since(begin)
+		begin = host.tick_now()
 	}
 	if !work.parallel do lb_emit_inline_procs(m)
 	if pool.profile {
-		pool.timing.emission = time.tick_since(begin)
+		pool.timing.emission = host.tick_since(begin)
 		for stats in work.stats {
 			pool.timing.emission_worker_time += stats.emit_elapsed
 			if stats.emit_longest > pool.timing.emission_longest {
@@ -137,8 +134,8 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 	}
 	peak_stencil_bytes = max(peak_stencil_bytes, stencil_bytes)
 	if dev_inline {
-		if _, enabled := os.lookup_env("ODINC2_INLINE_STATS", context.allocator); enabled {
-			fmt.eprintf(
+		if _, enabled := host.api->getenv("ODINC2_INLINE_STATS", context.allocator); enabled {
+			host.eprintf(
 				"odinc2 inline: call sites inlined: %d; procedures with stencils: %d; procedures dropped: 0; peak stencil bytes: %d%s\n",
 				inline_count,
 				work.stencil_count,
@@ -148,8 +145,7 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		}
 	}
 
-	build_graph :: proc(_: int, data: rawptr) {
-		work := (^Inline_Work)(data)
+	build_graph :: proc(work: ^Inline_Work) {
 		m := work.m
 		count := len(m.elf_procs)
 		work.count = count
@@ -180,8 +176,9 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				graph.callers[ref.id].allocator = context.allocator
 				append(&graph.callers[ref.id], u32(id))
 			}
+			// Symbol ids follow the order threads declared them in; the nodes come
+			// from lowering one body and are the same in every build.
 			slice.sort_by(calls, proc(a, b: bac.Sym_Ref) -> bool {
-				if a.id != b.id do return a.id < b.id
 				return a.node < b.node
 			})
 			graph.calls[id] = calls
@@ -193,7 +190,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 
 		// Members of one component never inline each other, so each is a separate item.
 		work.queue.ids = make([]int, count)
-		work.remaining = make([]int, count)
 		for &component, id in graph.components {
 			for member in component.members {
 				for caller in graph.callers[member] {
@@ -208,7 +204,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				for member in component.members do lb_ready_push(&work.queue, int(member))
 			}
 		}
-		for callers, id in graph.callers do work.remaining[id] = len(callers)
 		if work.parallel {
 			work.queue.emit_left = work.stencil_count
 			priority_queue.init(
@@ -223,24 +218,27 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		}
 	}
 
-	run_stage :: proc(index: int, data: rawptr) {
+	run_stage :: proc(data: rawptr) -> int {
 		work := (^Inline_Work)(data)
 		pool := work.m.backend_pool
+		index := jobs.current_thread_index()
 		if !work.parallel {
-			work.stats[index] = run_components(work, work.m.allocator, &pool.emission)
-			return
+			run_components(work, work.m.allocator, &pool.emission, &work.stats[index])
+			return 0
 		}
+
 		worker := &pool.workers[index]
 		context.allocator, context.temp_allocator = lb_backend_worker_allocators(worker)
-		work.stats[index] = run_components(work, context.allocator, &worker.emission)
+		defer lb_backend_worker = nil
+		run_components(work, context.allocator, &worker.emission, &work.stats[index])
+		return 0
 	}
 
 	run_components :: proc(
 		work: ^Inline_Work,
 		allocator: mem.Allocator,
 		emission: ^lbAbiEmitStorage,
-	) -> (
-		stats: Inline_Stats,
+		stats: ^Inline_Stats,
 	) {
 		graph := &work.graph
 		queue := &work.queue
@@ -251,10 +249,10 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 			item, kind := lb_ready_pop(queue, work.parallel)
 			if kind == .Done do break
 			if kind == .Emit {
-				begin := time.tick_now()
+				begin := host.tick_now()
 				emit_inline_proc(work.m, item, body, emission)
 				lb_abi_reset_body_storage(body)
-				elapsed := time.tick_since(begin)
+				elapsed := host.tick_since(begin)
 				stats.emit_elapsed += elapsed
 				if elapsed > stats.emit_longest {
 					stats.emit_longest = elapsed
@@ -283,12 +281,11 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 
 					forced := hint == checker.ProcInlining_inline ||
 					          callee.inlining == checker.ProcInlining_inline
-					calls_left := &work.remaining[ref.id]
 					if !forced {
 						if callee.stencil.weight > 1000 do continue
-						count: int
-						if work.parallel do count = sync.atomic_load_explicit(calls_left, .Relaxed)
-						else do count = calls_left^
+						// The call sites before any inlining: how many are left at a given
+						// moment depends on which callers other threads got to first.
+						count := len(graph.callers[ref.id])
 						callee_weight := lb_inline_weight_category(callee.stencil.weight * count)
 						if !lb_inline_weight_can_merge(caller_weight, callee_weight) && count > 1 {
 							continue
@@ -301,13 +298,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 					if bac.get_inputs(&ir, ref.node)[0] == 0 do continue
 					assert(node.itype == .Call && len(callee.stencil.mem) != 0)
 					ssa.inline_call(&ir, ref.node, callee.stencil)
-					if work.parallel {
-						old_count := sync.atomic_sub_explicit(calls_left, 1, .Relaxed)
-						assert(old_count > 0)
-					} else {
-						assert(calls_left^ > 0)
-						calls_left^ -= 1
-					}
 					stats.count += 1
 					changed = true
 				}
@@ -350,12 +340,12 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 					priority_queue.push(&queue.emit, lbEmitTask{int(id), saved.stencil.weight})
 					if pool.profile && saved.stencil.weight > work.largest_weight {
 						work.largest_weight = saved.stencil.weight
-						pool.timing.largest_ready = time.tick_since(work.stage_begin)
+						pool.timing.largest_ready = host.tick_since(work.stage_begin)
 						pool.timing.largest_name = work.m.elf_procs[id].name
 					}
 				}
 				if queue.finished == len(queue.ids) && pool.profile {
-					pool.timing.scc_done = time.tick_since(work.stage_begin)
+					pool.timing.scc_done = host.tick_since(work.stage_begin)
 				}
 				if pushed || queue.tail != old_tail || queue.finished == len(queue.ids) {
 					sync.cond_broadcast(&queue.ready)
@@ -363,7 +353,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				sync.mutex_unlock(&queue.mutex)
 			}
 		}
-		return
 	}
 
 	strong_connect :: proc(graph: ^Call_Graph, id: u32) {

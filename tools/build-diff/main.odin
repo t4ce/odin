@@ -17,7 +17,6 @@ and compare program termination, stdout and stderr byte for byte.
   -build-flag:<arg>   Add one argument to both compilers (repeatable)
   -oracle-flag:<arg>  Add one argument to the oracle (repeatable)
   -port-flag:<arg>    Add one argument to the candidate (repeatable)
-  -plain-atomics     Shorthand for -port-flag:-plain-atomics
   -linker:<exe>      C compiler driver (default: cc)
   -link-arg:<arg>     Add one link argument after the object (repeatable)
   -stdin:<path>      Read the same input file for both runs (default: /dev/null)
@@ -154,9 +153,6 @@ parse_options :: proc(args: []string) -> (opts: Options, valid: bool) {
 			continue
 		case "-verbose":
 			opts.verbose = true
-			continue
-		case "-plain-atomics":
-			append(&opts.port_flags, "-plain-atomics")
 			continue
 		}
 		name, _, value := strings.partition(arg, ":")

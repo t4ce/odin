@@ -2,10 +2,9 @@
 // Modified from core/odin/parser/parser.odin at the pin in ../PLAM.md.
 package odin_parser
 
-import "core:odin/ast"
-import "core:odin/tokenizer"
-
-import "core:fmt"
+import "../host"
+import "../vendored/odin/ast"
+import "../vendored/odin/tokenizer"
 
 Warning_Handler :: #type proc(pos: tokenizer.Pos, fmt: string, args: ..any)
 Error_Handler :: #type proc(pos: tokenizer.Pos, fmt: string, args: ..any)
@@ -63,14 +62,14 @@ Import_Decl_Kind :: enum {
 }
 
 default_warning_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
-	fmt.eprintf("%s(%d:%d): Warning: ", pos.file, pos.line, pos.column)
-	fmt.eprintf(msg, ..args)
-	fmt.eprintf("\n")
+	host.eprintf("%s(%d:%d): Warning: ", pos.file, pos.line, pos.column)
+	host.eprintf(msg, ..args)
+	host.eprintf("\n")
 }
 default_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
-	fmt.eprintf("%s(%d:%d): ", pos.file, pos.line, pos.column)
-	fmt.eprintf(msg, ..args)
-	fmt.eprintf("\n")
+	host.eprintf("%s(%d:%d): ", pos.file, pos.line, pos.column)
+	host.eprintf(msg, ..args)
+	host.eprintf("\n")
 }
 
 warn :: proc(p: ^Parser, pos: tokenizer.Pos, msg: string, args: ..any) {

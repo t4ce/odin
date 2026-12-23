@@ -1,8 +1,8 @@
 package backend
 
+import "../host"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/ssa"
-import "../vendored/odin-son/utils/arna"
 
 lbBlock :: struct {
 	name:                         string,
@@ -206,7 +206,7 @@ lb_add_phi_incoming :: proc(phi: ^lbPhi, edge: ^lbEdge, value: lbValue) {
 
 lb_seal_blocks :: proc(p: ^lbProcedure) {
 	ir := &p.ir
-	context.allocator, _ = arna.scrath(p.allocator)
+	context.allocator, _ = host.scratch_begin(p.allocator)
 	ordered: [dynamic]^lbBlock
 	stack: [dynamic]Visit
 	Visit :: struct {

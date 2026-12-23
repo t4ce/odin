@@ -72,9 +72,11 @@ lbAddrMetadata :: struct {
 // Node IDs belong to a procedure. Module-wide references instead name the
 // ELF table entry from which each procedure can materialize its own address.
 lbSymbol :: struct {
-	kind: Elf_Data_Reloc_Kind,
-	id:   u32,
-	type: ^Type, // Pointee type for data, procedure type for text.
+	kind:         Elf_Data_Reloc_Kind,
+	id:           u32,
+	type:         ^Type, // Pointee type for data, procedure type for text.
+	// Data only; mirrors Elf_Data.thread_local so lowering needs no lock.
+	thread_local: bool,
 }
 
 lbTypeInfoMembers :: struct {
@@ -113,7 +115,6 @@ lbModule :: struct {
 
 	// This is Set if this module defines type info entries
 	type_info_members:                     ^lbTypeInfoMembers,
-	global_array_index:                    u32,
 	values:                                ck.PtrMap(^ck.Entity, lbSymbol),
 	members:                               ck.StringMap(lbSymbol),
 	procedures:                            ck.StringMap(^lbProcedure),
@@ -144,7 +145,6 @@ lbModule :: struct {
 }
 
 lbGenerator :: struct {
-	plain_atomics:          bool,
 	unsupported_error:      bool,
 	odin_swiftself:         bool,
 	info:                   ^ck.CheckerInfo,

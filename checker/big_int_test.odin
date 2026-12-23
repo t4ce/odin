@@ -1,3 +1,4 @@
+#+build !freestanding
 package checker
 
 import "core:testing"
