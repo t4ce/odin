@@ -26,6 +26,17 @@ big_rat_normalize :: proc(num, den: ^mp_int) {
 	num^, den^ = r.a, r.b
 }
 
+// Construct decimal powers with the small-multiplier primitive used by decimal
+// parsing. General exponentiation exercises aliasing paths in core:math/big
+// that are unnecessary here and unreliable in the freestanding profile.
+big_rat_pow_ten :: proc(dst: ^BigInt, exponent: int) {
+	mp_clear(dst)
+	mp_set_u64(dst, 1)
+	for _ in 0..<exponent {
+		big_int_assert(big.mul(dst, dst, big.DIGIT(10)))
+	}
+}
+
 big_rat_from_decimal_string :: proc(s: string, num, den: ^mp_int) -> bool {
 	digits, alloc_err := make([]byte, len(s) + 1, context.temp_allocator)
 	assert(alloc_err == nil)
@@ -109,10 +120,9 @@ big_rat_from_decimal_string :: proc(s: string, num, den: ^mp_int) -> bool {
 	mp_set_u64(den, 1)
 
 	if net != 0 {
-		ten := big_int_make_u64(10)
 		p: BigInt
-		defer big.destroy(&ten, &p)
-		big_int_assert(big.pow(&p, &ten, int(abs(net))))
+		defer mp_clear(&p)
+		big_rat_pow_ten(&p, int(abs(net)))
 		if net > 0 {
 			big_int_mul(num, num, &p)
 		} else {

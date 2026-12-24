@@ -8,7 +8,7 @@ import "core:sync"
 Ast_Conversion :: struct {
 	file:     ^AstFile,
 	text:     string,
-	tokens:   [dynamic]ts.Token,
+	tokens:   []ts.Token,
 	groups:   []^ast.Comment_Group,
 	nodes:    map[^ast.Node]^Ast,
 	comments: map[^ast.Comment_Group]^CommentGroup,
@@ -24,7 +24,6 @@ convert_ast_file :: proc(f: ^AstFile, source: ^ast.File) -> bool {
 	c := Ast_Conversion {
 		file     = f,
 		text     = source.src,
-		tokens   = make([dynamic]ts.Token, context.temp_allocator),
 		groups   = source.comments[:],
 		nodes    = make(map[^ast.Node]^Ast, context.temp_allocator),
 		comments = make(
@@ -33,21 +32,27 @@ convert_ast_file :: proc(f: ^AstFile, source: ^ast.File) -> bool {
 		),
 		ok       = true,
 	}
-	defer delete(c.tokens)
+	defer delete(c.tokens, context.temp_allocator)
 	defer delete(c.nodes)
 	defer delete(c.comments)
-
 	// Some core AST nodes record only positions, or omit punctuation altogether.
 	lexer: ts.Tokenizer
 	ts.init(&lexer, c.text, source.fullpath, nil)
 	lexer.flags += {.Insert_Semicolon}
+	tokens := make([]ts.Token, len(c.text)/2 + 64, context.temp_allocator)
+	token_count := 0
 	for {
 		tok := ts.scan(&lexer)
-		append(&c.tokens, tok)
+		if token_count == len(tokens) {
+			return false
+		}
+		tokens[token_count] = tok
+		token_count += 1
 		if tok.kind == .EOF {
 			break
 		}
 	}
+	c.tokens = tokens[:token_count]
 	if lexer.error_count != 0 {
 		return false
 	}
@@ -122,6 +127,13 @@ convert_ast_token_index :: proc(c: ^Ast_Conversion, offset: int) -> int {
 			lo = mid + 1
 		} else {
 			hi = mid
+		}
+	}
+	// Keep conversion usable if a token group has out-of-order recovery
+	// positions. The common path still binary-searches the sorted stream.
+	if lo == len(c.tokens) {
+		for tok, i in c.tokens {
+			if tok.pos.offset >= offset do return i
 		}
 	}
 	return lo
@@ -245,10 +257,16 @@ convert_ast_enum_comment :: proc(
 	}
 	group := c.groups[i]
 	j := convert_ast_token_index(c, end.offset)
+	if j == 0 || j >= len(c.tokens) {
+		return nil
+	}
 	last := c.tokens[j - 1]
 	if c.tokens[j].kind == .Comma {
 		last = c.tokens[j]
 		j += 1
+		if j >= len(c.tokens) {
+			return nil
+		}
 	}
 	if c.tokens[j].pos.offset == group.pos.offset &&
 	   last.pos.line == group.pos.line {
@@ -633,7 +651,7 @@ convert_ast_node :: proc(c: ^Ast_Conversion, node: ^ast.Node) -> ^Ast {
 		)
 	case ^ast.Type_Assertion:
 		dot := convert_ast_next(c, n.expr.end.offset)
-		assert(dot.kind == Token_Period)
+		assert(dot.kind == Token_Period || dot.kind == Token_Question)
 		result = ast_type_assertion(
 			f,
 			convert_ast_node(c, n.expr),

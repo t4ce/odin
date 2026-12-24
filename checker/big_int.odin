@@ -312,11 +312,13 @@ big_int_exp_u64 :: proc(dst, x: ^BigInt, y: u64, success: ^bool) {
 		return
 	}
 
-	// Note: The cutoff for square-multiply being faster than the naive
-	// for loop is when exp > 4, but it probably isn't worth adding
-	// a fast path.
-	big_int_detach(dst, x)
-	big_int_assert(big.pow(dst, x, int(y)))
+	// Decimal integer exponents are capped at 512 by the caller. Reuse the
+	// small multiply path so the freestanding profile does not depend on the
+	// generic power helper's destination aliasing.
+	big_int_from_u64(dst, 1)
+	for _ in 0..<y {
+		big_int_mul(dst, dst, x)
+	}
 	success^ = true
 }
 

@@ -1,0 +1,12 @@
+package formatter
+
+import "core:fmt"
+
+format_report :: proc(name: string, count: int, ratio: f64) {
+	fmt.printf("%s: %d entries, %.2f%% complete\n", name, count, ratio)
+}
+
+main :: proc() {
+	fmt.println("odinc formatter example")
+	format_report("formatter", 7, 87.5)
+}

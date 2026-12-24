@@ -797,7 +797,10 @@ init_build_context :: proc(
 		}
 	}
 
-	if bc.metrics.os == TargetOs_freestanding {
+	// Generic freestanding targets have no process entry. TRUEOS Blueprints do:
+	// the loader calls the argv entry selected by the package header.
+	trueos := map_get(&bc.defined_values, "TRUEOS") != nil
+	if bc.metrics.os == TargetOs_freestanding && !trueos {
 		bc.no_entry_point = true
 	} else {
 		if bc.no_rtti {

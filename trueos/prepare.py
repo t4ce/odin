@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TRUEOS_DIR = ROOT / 'trueos'
 BUILD = TRUEOS_DIR / 'build'
 SDK = Path(sys.argv[1]).resolve()
-ODIN_SON_TRUEOS = Path('/home/t4ce/Repositories/odin-son/trueos')
+ODIN_SON_TRUEOS = ROOT.parent / 'odin-son/trueos'
 
 def overlay(source, dest, replace=()):
     dest.mkdir(parents=True, exist_ok=True)
@@ -25,21 +25,31 @@ if stage.exists():
     shutil.rmtree(stage)
 stage.mkdir(parents=True)
 
-shutil.copy2(ROOT / 'main.odin', stage / 'main.odin')
-for name in ('backend', 'checker', 'parser', 'pool'):
+for name in (
+    'main.odin',
+    'driver_linux.odin',
+    'driver_trueos.odin',
+    'embedded.odin',
+    'trueos_tui.odin',
+    'formatter.source',
+):
+    shutil.copy2(ROOT / name, stage / name)
+for name in ('backend', 'checker', 'host', 'parser', 'pool'):
     shutil.copytree(ROOT / name, stage / name, dirs_exist_ok=True)
 
-# Link vendored/odin-son so ../vendored/odin-son/* imports resolve.
+# Link the compiler's vendored packages so ../vendored/* imports resolve.
 vendored = stage / 'vendored'
 vendored.mkdir(parents=True, exist_ok=True)
+if not (vendored / 'odin').exists():
+    (vendored / 'odin').symlink_to(ROOT / 'vendored/odin', target_is_directory=True)
 (vendored / 'odin-son').symlink_to(ROOT / 'vendored/odin-son', target_is_directory=True)
 
 # Drop test files so core:testing isn't pulled in.
 for test in stage.rglob('*_test.odin'):
     test.unlink()
 
-# Copy odin-son's TRUEOS platform wrapper (freestanding os shim).
-shutil.copytree(ODIN_SON_TRUEOS / 'platform', stage / 'platform', dirs_exist_ok=True)
+# Stage the repository's language-neutral TRUEOS bindings.
+shutil.copytree(ROOT / 'platform', stage / 'platform', dirs_exist_ok=True)
 
 # Prepare disposable SDK overlay reusing odin-son's TRUEOS adapters.
 sdk = BUILD / 'sdk'
@@ -50,22 +60,27 @@ if (sdk / 'core').is_symlink():
     (sdk / 'core').unlink()
 overlay(SDK / 'core', sdk / 'core', ('fmt',))
 
-if (sdk / 'core/crypto').is_symlink():
-    (sdk / 'core/crypto').unlink()
-overlay(SDK / 'core/crypto', sdk / 'core/crypto', ('sha2',))
-sha2 = sdk / 'core/crypto/sha2'
-(sha2 / 'sha256_impl_hw_intel.odin').unlink(missing_ok=True)
-p = sha2 / 'sha256_impl_hw_gen.odin'
-p.write_text(p.read_text().replace('#+build !amd64\n', ''))
-
-if (sdk / 'core/odin').is_symlink():
-    (sdk / 'core/odin').unlink()
-overlay(SDK / 'core/odin', sdk / 'core/odin', ('parser',))
-(sdk / 'core/odin/parser/parse_files.odin').unlink(missing_ok=True)
-
 shutil.copy2(ODIN_SON_TRUEOS / 'runtime.odin', sdk / 'base/runtime/os_specific_freestanding.odin')
 shutil.copy2(ODIN_SON_TRUEOS / 'heap.odin', sdk / 'base/runtime/heap_allocator_other.odin')
 shutil.copy2(ODIN_SON_TRUEOS / 'fmt.odin', sdk / 'core/fmt/fmt_trueos.odin')
+
+# The compiler's big-number paths use u128 division. Avoid x86-64 assembly
+# templates here: the TRUEOS code-generation profile does not execute them.
+udiv = sdk / 'base/runtime/udivmod128.odin'
+udiv_text = udiv.read_text()
+if 'when ODIN_ARCH == .amd64 {' not in udiv_text:
+    raise SystemExit('runtime u128 division adapter no longer matches upstream')
+udiv.write_text(udiv_text.replace('when ODIN_ARCH == .amd64 {', 'when false {'))
+udiv_text = udiv.read_text()
+case = 'case ODIN_ARCH == .amd64 && d_hi == 0 && n_hi < d_lo:'
+if case not in udiv_text:
+    raise SystemExit('runtime u128 division case no longer matches upstream')
+udiv.write_text(udiv_text.replace(case, 'case false:'))
+udiv_text = udiv.read_text()
+small = 'case ODIN_ARCH != .amd64 && n_hi == 0 && d_hi == 0:'
+if small not in udiv_text:
+    raise SystemExit('runtime u128 small-division case no longer matches upstream')
+udiv.write_text(udiv_text.replace(small, 'case n_hi == 0 && d_hi == 0:'))
 
 if (sdk / 'core/mem').is_symlink():
     (sdk / 'core/mem').unlink()
@@ -76,70 +91,6 @@ if (sdk / 'core/sync').is_symlink():
     (sdk / 'core/sync').unlink()
 overlay(SDK / 'core/sync', sdk / 'core/sync')
 shutil.copy2(ODIN_SON_TRUEOS / 'sync.odin', sdk / 'core/sync/thread_trueos.odin')
-
-# Patch build_settings.odin to avoid core:sys/posix.{realpath,free,sysconf} on freestanding TRUEOS.
-bs = stage / 'checker/build_settings.odin'
-bs_txt = bs.read_text()
-bs_txt = bs_txt.replace('p := posix.realpath(cstr, nil)\n\tdefer posix.free(p)', 'p: cstring = nil')
-bs_txt = bs_txt.replace('resolved := posix.realpath(cpath, nil)', 'resolved: cstring = nil')
-bs_txt = bs_txt.replace('posix.free(resolved)', '')
-bs_txt = bs_txt.replace('posix.sysconf(posix.SC(posix._SC_NPROCESSORS_ONLN))', 'os.get_processor_core_count()')
-bs.write_text(bs_txt)
-
-# Patch packages.odin to avoid linux.fstat on freestanding TRUEOS.
-pk = stage / 'checker/packages.odin'
-pk_txt = pk.read_text()
-pk_txt = pk_txt.replace('if linux.fstat(h, &st) == .NONE {', 'if false {')
-pk.write_text(pk_txt)
-
-# Minimal freestanding stub for checker/confine_linux.odin.
-(stage / 'checker/confine_trueos.odin').write_text('''#+build freestanding
-package checker
-
-Confine_Handle :: distinct int
-CONFINE_NO_HANDLE :: Confine_Handle(-1)
-CONFINE_ANY :: 0
-CONFINE_SANDBOX :: 1
-
-confine_open :: proc(path: string, kind: int, out_handle: ^Confine_Handle, out_is_dir: ^bool) -> ConfineResult {
-	out_handle^ = CONFINE_NO_HANDLE
-	out_is_dir^ = false
-	return Confine_NotExists
-}
-confine_close :: proc(h: Confine_Handle) {}
-confine_size :: proc(h: Confine_Handle) -> i64 { return 0 }
-confine_read :: proc(h: Confine_Handle, data: rawptr, size: int, bytes_read: ^int) -> bool {
-	if bytes_read != nil { bytes_read^ = 0 }
-	return false
-}
-confine_read_directory :: proc(path: string, list: ^[dynamic]FileInfo) -> ReadDirectoryError { return ReadDirectory_NotExists }
-confine_free_directory :: proc(list: ^[dynamic]FileInfo) {}
-confine_active :: proc() -> bool { return false }
-confine_probe :: proc(fullpath: string, scope: int, out_is_dir: ^bool) -> ConfineResult {
-	out_is_dir^ = false
-	return Confine_NotExists
-}
-confine_add_root :: proc(root: string, primary: bool) -> bool { return true }
-confine_scope_of :: proc(dir: string) -> int { return CONFINE_SANDBOX }
-confine_collection_scope :: proc(dir: string) -> int { return CONFINE_ANY }
-''')
-
-# Patch backend/parallel.odin to avoid linux.getcpu on freestanding TRUEOS.
-bp = stage / 'backend/parallel.odin'
-bp_txt = bp.read_text()
-bp_txt = bp_txt.replace('if largest do linux.getcpu(&pool.timing.work_largest_cpu_begin, nil)', '')
-bp_txt = bp_txt.replace('linux.getcpu(&pool.timing.work_largest_cpu_end, nil)', '')
-bp.write_text(bp_txt)
-
-# Patch checker_paths.odin to avoid core:sys/posix.getcwd on freestanding TRUEOS.
-cp = stage / 'checker/checker_paths.odin'
-cp_txt = cp.read_text()
-cp_txt = cp_txt.replace('import "core:sys/posix"\n', '')
-cp_txt = cp_txt.replace(
-    'buf: [4096]u8\n\tcwd := posix.getcwd(raw_data(buf[:]), len(buf))\n\tif cwd == nil {return ""}\n\treturn strings.concatenate({string(cwd), "/", path}, a)',
-    'return strings.concatenate({"/", path}, a)',
-)
-cp.write_text(cp_txt)
 
 # Freestanding stubs for core:c/libc constants/types and core:thread._IS_SUPPORTED.
 if (sdk / 'core/c').is_symlink():

@@ -6,7 +6,6 @@ package host
 import "base:runtime"
 import "core:fmt"
 
-File :: distinct uintptr
 Thread :: distinct uintptr
 Stream :: enum u8 {
 	Stdout,
@@ -21,8 +20,16 @@ File_Error :: enum u8 {
 	Unknown,
 }
 Stat :: struct {
-	size:   i64,
-	is_dir: bool,
+	size:         i64,
+	is_dir:       bool,
+	identity:     File_Identity,
+	has_identity: bool,
+}
+// A stable object identity, independent of path spelling. Linux maps this to
+// (device, inode); TRUEOS maps it to (root_id, file_id).
+File_Identity :: struct {
+	domain: u64,
+	record: u64,
 }
 Dir_Entry :: struct {
 	name:   string, // base name
@@ -39,6 +46,7 @@ Api :: struct {
 	release:       proc(a: ^Api, ptr: rawptr, size: uint),
 	// Must be safe to call concurrently; one call is one message.
 	write:         proc(a: ^Api, stream: Stream, data: []u8),
+	is_terminal:   proc(a: ^Api, stream: Stream) -> bool,
 	exit:          proc(a: ^Api, code: int) -> !,
 	getenv:        proc(a: ^Api, name: string, allocator: runtime.Allocator) -> (value: string, ok: bool),
 	cpu_count:     proc(a: ^Api) -> int,
@@ -57,14 +65,9 @@ Api :: struct {
 	realpath:      proc(a: ^Api, path: string, allocator: runtime.Allocator) -> (path_out: string, ok: bool),
 	// Follows symlinks.
 	stat:          proc(a: ^Api, path: string) -> (Stat, File_Error),
-	// Directories open too; their handle is only good for identity and close.
-	file_open:     proc(a: ^Api, path: string) -> (f: File, is_dir: bool, err: File_Error),
-	// -1 on error.
-	file_size:     proc(a: ^Api, f: File) -> i64,
-	// Reads until `buf` is full or the end of the file.
-	file_read:     proc(a: ^Api, f: File, buf: []u8) -> (n: int, ok: bool),
-	file_close:    proc(a: ^Api, f: File),
-	file_identity: proc(a: ^Api, f: File) -> (dev, ino: u64, ok: bool),
+	// Reads one complete regular file. The buffer belongs to the caller and is
+	// released with `allocator`; no open-file state crosses the host boundary.
+	read_file:     proc(a: ^Api, path: string, allocator: runtime.Allocator) -> ([]u8, File_Error),
 	// Excludes . and .., unsorted.
 	dir_read:      proc(a: ^Api, path: string, allocator: runtime.Allocator) -> ([]Dir_Entry, File_Error),
 	// Replaces `path` atomically (temporary file and rename).
@@ -73,6 +76,16 @@ Api :: struct {
 
 // Set by the driver before anything else runs.
 api: ^Api
+
+path_exists :: proc(path: string) -> bool {
+	_, err := api->stat(path)
+	return err == .None
+}
+
+path_is_directory :: proc(path: string) -> bool {
+	st, err := api->stat(path)
+	return err == .None && st.is_dir
+}
 
 // Printing. Formats into a stack buffer, or the heap for long messages, then
 // writes the whole message at once.

@@ -2,18 +2,10 @@ package odinc2
 
 import jobs "pool"
 import "backend"
-import "base:runtime"
 import "checker"
 import "core:flags"
 import "core:fmt"
-import "core:mem/virtual"
-import "core:os"
 import "core:strings"
-import "core:sync"
-import "core:sys/linux"
-import "core:sys/posix"
-import "core:thread"
-import "core:time"
 import "host"
 import "vendored/odin-son/utils/arna"
 
@@ -37,6 +29,7 @@ Command_Flags :: struct {
 	target_features:           string,
 	thread_count:              int,
 	no_threaded_checker:       bool,
+	no_thread_local:           bool `usage:"Treat @(thread_local) globals as ordinary globals for a single-threaded target"`,
 	no_escape_analysis:        bool,
 	no_atomic_analysis:        bool,
 	max_error_count:           int,
@@ -54,12 +47,7 @@ Command_Flags :: struct {
 	error_pos_style:           string,
 }
 
-main :: proc() {
-	os.exit(run(os.args[1:]))
-}
-
 run :: proc(args: []string) -> int {
-	host.api = &the_api
 	if len(args) == 0 || (args[0] != "check" && args[0] != "build") {
 		fmt.eprintln("Usage: odinc2 check <package-or-file> [flags]")
 		fmt.eprintln(
@@ -92,9 +80,9 @@ run :: proc(args: []string) -> int {
 	checker.init_string_interner()
 	checker.init_global_error_collector()
 	init_terminal()
-	root, root_env_set := os.lookup_env("ODIN_ROOT", context.allocator)
-	if root_env_set && !os.is_directory(root) {
-		if os.exists(root) {
+	root, root_env_set := host.api->getenv("ODIN_ROOT", context.allocator)
+	if root_env_set && !host.path_is_directory(root) {
+		if host.path_exists(root) {
 			fmt.eprintf("Invalid ODIN_ROOT, expected a directory, got %s\n", root)
 		} else {
 			fmt.eprintf(
@@ -111,7 +99,7 @@ run :: proc(args: []string) -> int {
 	}
 	for name in ([?]string{"base", "core"}) {
 		path := checker.get_fullpath_relative(context.allocator, root, name, nil)
-		if !os.is_directory(path) {
+		if !host.path_is_directory(path) {
 			fmt.eprintf(
 				"Cannot find the library collection '%s'. Is the ODIN_ROOT set up correctly?\n",
 				name,
@@ -169,6 +157,7 @@ run :: proc(args: []string) -> int {
 	   options.dev_inline ||
 	   options.dev_opt != "" ||
 	   options.unsupported != "" ||
+	   options.no_thread_local ||
 	   options.show_stats {
 		fmt.eprintln(
 			"-build-mode, -out, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt, -unsupported and -show-stats are build flags",
@@ -191,9 +180,10 @@ run :: proc(args: []string) -> int {
 	}
 	checker.init_build_context(target, checker.Subtarget_Default)
 	if build &&
-	   (bc.metrics.os != checker.TargetOs_linux ||
-			   bc.metrics.arch != checker.TargetArch_amd64) {
-		fmt.eprintln("odinc2 build supports only Linux amd64")
+	   (bc.metrics.arch != checker.TargetArch_amd64 ||
+			   (bc.metrics.os != checker.TargetOs_linux &&
+					   bc.metrics.os != checker.TargetOs_freestanding)) {
+		fmt.eprintln("odinc2 build supports Linux amd64 and freestanding amd64")
 		return 1
 	}
 	if !checker.init_build_paths(init_filename, options.out) ||
@@ -265,6 +255,7 @@ apply_flags :: proc(
 	bc := &checker.build_context
 	bc.no_entry_point = options.no_entry_point
 	bc.no_threaded_checker = options.no_threaded_checker
+	bc.no_thread_local = options.no_thread_local
 	bc.ignore_unused_defineables = options.ignore_unused_defineables
 	bc.ignore_warnings = options.ignore_warnings
 	bc.warnings_as_errors = options.warnings_as_errors
@@ -383,7 +374,7 @@ apply_flags :: proc(
 			return
 		}
 		fullpath := checker.path_spelled_existing(context.allocator, path, nil)
-		if !os.is_directory(fullpath) {
+		if !host.path_is_directory(fullpath) {
 			fmt.eprintf(
 				"Library collection '%s' path must be a directory, got '%s'\n",
 				name,
@@ -395,7 +386,7 @@ apply_flags :: proc(
 	}
 	for path in options.sandbox_root {
 		fullpath := checker.path_spelled_existing(context.allocator, path, nil)
-		if !os.is_directory(fullpath) {
+		if !host.path_is_directory(fullpath) {
 			fmt.eprintf(
 				"-sandbox-root must be a directory, got '%s'\n",
 				fullpath if fullpath != "" else path,
@@ -452,7 +443,7 @@ resolve_initial_package :: proc(
 	string,
 	bool,
 ) {
-	if path != "" && os.is_directory(path) {
+	if path != "" && host.path_is_directory(path) {
 		return path, true
 	}
 	if single_file {
@@ -461,7 +452,7 @@ resolve_initial_package :: proc(
 				"Expected either a directory or a .odin file, got '%s'\n",
 				path,
 			)
-		} else if !os.exists(path) {
+		} else if !host.path_exists(path) {
 			fmt.eprintf("The file '%s' was not found.\n", path)
 		} else {
 			return path, true
@@ -485,7 +476,7 @@ resolve_initial_package :: proc(
 				relative_path,
 				nil,
 			)
-			if os.is_directory(fullpath) {
+			if host.path_is_directory(fullpath) {
 				return fullpath, true
 			}
 		}
@@ -496,7 +487,7 @@ resolve_initial_package :: proc(
 		"ERROR: `odinc2 %s` takes a package/directory as its first argument.\n",
 		command,
 	)
-	if os.exists(path) {
+	if host.path_exists(path) {
 		fmt.eprintf("Did you mean `odinc2 %s %s -file`?\n", command, path)
 		fmt.eprintln(
 			"The `-file` flag tells it to treat a file as a self-contained package.",
@@ -593,15 +584,15 @@ init_target_features :: proc() -> bool {
 }
 
 init_terminal :: proc() {
-	if _, set := os.lookup_env("NO_COLOR", context.temp_allocator); set {
+	if _, set := host.api->getenv("NO_COLOR", context.temp_allocator); set {
 		return
 	}
-	_, forced := os.lookup_env("FORCE_COLOR", context.temp_allocator)
-	term := os.get_env("TERM", context.temp_allocator)
-	odin_terminal := os.get_env("ODIN_TERMINAL", context.temp_allocator)
+	_, forced := host.api->getenv("FORCE_COLOR", context.temp_allocator)
+	term, _ := host.api->getenv("TERM", context.temp_allocator)
+	odin_terminal, _ := host.api->getenv("ODIN_TERMINAL", context.temp_allocator)
 	checker.build_context.has_ansi_terminal_colours =
 		forced ||
-		(term != "dumb" && os.is_tty(os.stderr)) ||
+		(term != "dumb" && host.api->is_terminal(.Stderr)) ||
 		strings.equal_fold(odin_terminal, "ansi")
 }
 
@@ -619,21 +610,21 @@ run_frontend :: proc(frontend: ^Frontend) {
 	// main.cpp:4876
 	parser.package_parsed_proc = checker.check_collect_package_entities_worker_proc
 
-	_, profile := os.lookup_env("ODINC2_FRONTEND_STATS", context.allocator)
-	start: time.Tick
-	if profile do start = time.tick_now()
+	_, profile := host.api->getenv("ODINC2_FRONTEND_STATS", context.allocator)
+	start: host.Tick
+	if profile do start = host.tick_now()
 	if checker.parse_packages(parser, frontend.init_filename) != checker.ParseFile_None {
 		assert(
 			checker.any_errors(),
 			"parse_packages failed but no error was reported.",
 		)
 	}
-	if profile do fmt.eprintf("[frontend] parse=%v\n", time.tick_since(start))
+	if profile do fmt.eprintf("[frontend] parse=%v\n", host.tick_since(start))
 	if checker.any_errors() {
 		checker.print_all_errors()
 		return
 	}
-	if profile do start = time.tick_now()
+	if profile do start = host.tick_now()
 	checker.release_held_errors()
 	checker.check_parsed_files(c)
 	if !bc.ignore_unused_defineables {
@@ -646,7 +637,7 @@ run_frontend :: proc(frontend: ^Frontend) {
 		checker.print_all_errors()
 	}
 	frontend.ok = !checker.any_errors()
-	if profile do fmt.eprintf("[frontend] check=%v\n", time.tick_since(start))
+	if profile do fmt.eprintf("[frontend] check=%v\n", host.tick_since(start))
 }
 
 output_overwrites_an_input :: proc(p: ^checker.Parser) -> bool {
@@ -661,17 +652,15 @@ output_overwrites_an_input :: proc(p: ^checker.Parser) -> bool {
 	heap := checker.heap_allocator()
 	output_file := checker.path_to_string(heap, out^)
 	defer delete(output_file, heap)
-	out_id, err := os.stat(output_file, heap)
-	if err != nil {
+	out_stat, err := host.api->stat(output_file)
+	if err != .None || !out_stat.has_identity {
 		return false
 	}
-	defer os.file_info_delete(out_id, heap)
 	for pkg in p.packages {
 		for f in pkg.files {
-			id, stat_err := os.stat(f.fullpath, heap)
-			if stat_err == nil {
-				same := os.same_file(id, out_id)
-				os.file_info_delete(id, heap)
+			st, stat_err := host.api->stat(f.fullpath)
+			if stat_err == .None {
+				same := st.has_identity && st.identity == out_stat.identity
 				if same {
 					fmt.eprintf(
 						"Output path %s would overwrite the input %s.\n",
@@ -684,342 +673,4 @@ output_overwrites_an_input :: proc(p: ^checker.Parser) -> bool {
 		}
 	}
 	return false
-}
-
-// The host.Api on Linux.
-
-the_api := host.Api {
-	allocator     = {runtime.heap_allocator_proc, nil},
-	reserve       = api_reserve,
-	commit        = api_commit,
-	decommit      = api_decommit,
-	release       = api_release,
-	write         = api_write,
-	exit          = api_exit,
-	getenv        = api_getenv,
-	cpu_count     = api_cpu_count,
-	time_now      = api_time_now,
-	tick_now      = api_tick_now,
-	thread_start  = api_thread_start,
-	thread_join   = api_thread_join,
-	cwd           = api_cwd,
-	realpath      = api_realpath,
-	stat          = api_stat,
-	file_open     = api_file_open,
-	file_size     = api_file_size,
-	file_read     = api_file_read,
-	file_close    = api_file_close,
-	file_identity = api_file_identity,
-	dir_read      = api_dir_read,
-	write_file    = api_write_file,
-}
-
-api_reserve :: proc(a: ^host.Api, size: uint) -> ([]u8, runtime.Allocator_Error) {
-	return virtual.reserve(size)
-}
-
-api_commit :: proc(a: ^host.Api, ptr: rawptr, size: uint) -> runtime.Allocator_Error {
-	return virtual.commit(ptr, size)
-}
-
-api_decommit :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
-	virtual.decommit(ptr, size)
-}
-
-api_release :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
-	virtual.release(ptr, size)
-}
-
-@(private = "file")
-write_mutex: sync.Mutex
-
-api_write :: proc(a: ^host.Api, stream: host.Stream, data: []u8) {
-	f := os.stderr if stream == .Stderr else os.stdout
-	sync.mutex_guard(&write_mutex)
-	os.write(f, data)
-}
-
-api_exit :: proc(a: ^host.Api, code: int) -> ! {
-	os.exit(code)
-}
-
-api_getenv :: proc(
-	a: ^host.Api,
-	name: string,
-	allocator: runtime.Allocator,
-) -> (
-	value: string,
-	ok: bool,
-) {
-	return os.lookup_env(name, allocator)
-}
-
-api_cpu_count :: proc(a: ^host.Api) -> int {
-	return int(posix.sysconf(posix.SC(posix._SC_NPROCESSORS_ONLN)))
-}
-
-api_time_now :: proc(a: ^host.Api) -> i64 {
-	return time.to_unix_nanoseconds(time.now())
-}
-
-api_tick_now :: proc(a: ^host.Api) -> i64 {
-	return i64(time.tick_diff({}, time.tick_now()))
-}
-
-api_thread_start :: proc(
-	a: ^host.Api,
-	entry: proc(data: rawptr),
-	data: rawptr,
-) -> (
-	host.Thread,
-	bool,
-) {
-	// The handle is freed by thread.destroy, so it comes from the heap.
-	context.allocator = runtime.heap_allocator()
-	t := thread.create(proc(t: ^thread.Thread) {
-		when ODIN_OS == .Linux {
-			// NOTE: Don't permit any signal delivery to threads on Linux.
-			mask: posix.sigset_t
-			posix.sigfillset(&mask)
-			status := posix.pthread_sigmask(.BLOCK, &mask, nil)
-			assert(status == nil, "failed to block signals")
-		}
-		entry := (proc(data: rawptr))(t.user_args[0])
-		entry(t.data)
-	})
-	if t == nil {
-		return 0, false
-	}
-	t.data = data
-	t.user_args[0] = rawptr(entry)
-	thread.start(t)
-	return host.Thread(uintptr(t)), true
-}
-
-api_thread_join :: proc(a: ^host.Api, t: host.Thread) {
-	context.allocator = runtime.heap_allocator()
-	thread.destroy((^thread.Thread)(uintptr(t)))
-}
-
-api_cwd :: proc(
-	a: ^host.Api,
-	allocator: runtime.Allocator,
-) -> (
-	path: string,
-	ok: bool,
-) {
-	cwd, err := os.get_working_directory(allocator)
-	return cwd, err == nil
-}
-
-api_realpath :: proc(
-	a: ^host.Api,
-	path: string,
-	allocator: runtime.Allocator,
-) -> (
-	path_out: string,
-	ok: bool,
-) {
-	c, c_ok := path_cstring(path)
-	if !c_ok do return "", false
-	defer delete(c, runtime.heap_allocator())
-	p := posix.realpath(c, nil)
-	if p == nil {
-		return "", false
-	}
-	defer posix.free(p)
-	return strings.clone(string(p), allocator), true
-}
-
-@(private = "file")
-errno_to_file_error :: proc(e: linux.Errno) -> host.File_Error {
-	#partial switch e {
-	case .NONE:
-		return .None
-	case .ENOENT, .ENOTDIR:
-		return .Not_Exists
-	case .EACCES, .EPERM:
-		return .Permission
-	case .EINVAL, .ENAMETOOLONG, .ELOOP:
-		return .Invalid
-	}
-	return .Unknown
-}
-
-@(private = "file")
-path_cstring :: proc(path: string) -> (cstring, bool) {
-	if strings.index_byte(path, 0) >= 0 {
-		return nil, false
-	}
-	return strings.clone_to_cstring(path, runtime.heap_allocator()), true
-}
-
-api_stat :: proc(a: ^host.Api, path: string) -> (host.Stat, host.File_Error) {
-	c, c_ok := path_cstring(path)
-	if !c_ok do return {}, .Invalid
-	defer delete(c, runtime.heap_allocator())
-	st: linux.Stat
-	if e := linux.stat(c, &st); e != .NONE {
-		return {}, errno_to_file_error(e)
-	}
-	return {size = i64(st.size), is_dir = linux.S_ISDIR(st.mode)}, .None
-}
-
-api_file_open :: proc(
-	a: ^host.Api,
-	path: string,
-) -> (
-	f: host.File,
-	is_dir: bool,
-	err: host.File_Error,
-) {
-	c, c_ok := path_cstring(path)
-	if !c_ok do return 0, false, .Invalid
-	defer delete(c, runtime.heap_allocator())
-	fd, e := linux.open(c, {.NONBLOCK, .CLOEXEC})
-	if e != .NONE {
-		return 0, false, errno_to_file_error(e)
-	}
-	st: linux.Stat
-	if linux.fstat(fd, &st) != .NONE ||
-	   !(linux.S_ISDIR(st.mode) || linux.S_ISREG(st.mode)) {
-		linux.close(fd)
-		return 0, false, .Invalid
-	}
-	return host.File(uintptr(fd)), linux.S_ISDIR(st.mode), .None
-}
-
-api_file_size :: proc(a: ^host.Api, f: host.File) -> i64 {
-	st: linux.Stat
-	if linux.fstat(linux.Fd(f), &st) != .NONE {
-		return -1
-	}
-	return i64(st.size)
-}
-
-api_file_read :: proc(a: ^host.Api, f: host.File, buf: []u8) -> (n: int, ok: bool) {
-	for n < len(buf) {
-		got, err := linux.read(linux.Fd(f), buf[n:])
-		if err == .EINTR {
-			continue
-		}
-		if err != .NONE {
-			return n, false
-		}
-		if got == 0 {
-			break
-		}
-		n += got
-	}
-	return n, true
-}
-
-api_file_close :: proc(a: ^host.Api, f: host.File) {
-	linux.close(linux.Fd(f))
-}
-
-api_file_identity :: proc(a: ^host.Api, f: host.File) -> (dev, ino: u64, ok: bool) {
-	st: linux.Stat
-	if linux.fstat(linux.Fd(f), &st) != .NONE {
-		return
-	}
-	return u64(st.dev), u64(st.ino), true
-}
-
-api_dir_read :: proc(
-	a: ^host.Api,
-	path: string,
-	allocator: runtime.Allocator,
-) -> (
-	[]host.Dir_Entry,
-	host.File_Error,
-) {
-	c, c_ok := path_cstring(path)
-	if !c_ok do return nil, .Invalid
-	defer delete(c, runtime.heap_allocator())
-	fd, e := linux.open(c, {.DIRECTORY, .CLOEXEC})
-	if e != .NONE {
-		return nil, .Not_Dir if e == .ENOTDIR else errno_to_file_error(e)
-	}
-	dir := posix.fdopendir(posix.FD(fd))
-	if dir == nil {
-		linux.close(fd)
-		return nil, .Unknown
-	}
-	defer posix.closedir(dir)
-	dfd := linux.Fd(posix.dirfd(dir))
-
-	entries := make([dynamic]host.Dir_Entry, 0, 64, allocator)
-	for {
-		entry := posix.readdir(dir)
-		if entry == nil {
-			break
-		}
-		entry_name := cstring(&entry.d_name[0])
-		name := string(entry_name)
-		if name == "." || name == ".." {
-			continue
-		}
-		st: linux.Stat
-		if linux.fstatat(dfd, entry_name, &st, {.SYMLINK_NOFOLLOW}) != .NONE {
-			continue
-		}
-		if linux.S_ISLNK(st.mode) {
-			#partial switch linux.fstatat(dfd, entry_name, &st, {}) {
-			case .NONE:
-			case .ENOENT, .ENOTDIR, .ELOOP:
-				continue // dangling
-			case:
-				st = {}
-			}
-		}
-		append(
-			&entries,
-			host.Dir_Entry {
-				name = strings.clone(name, allocator),
-				size = i64(st.size),
-				is_dir = linux.S_ISDIR(st.mode),
-			},
-		)
-	}
-	return entries[:], .None
-}
-
-api_write_file :: proc(a: ^host.Api, path: string, data: []u8) -> host.File_Error {
-	heap := runtime.heap_allocator()
-	dir := path[:strings.last_index_byte(path, '/') + 1]
-	if dir == "" do dir = "."
-	staging, dir_err := os.make_directory_temp(dir, ".odinc2-out-*", heap)
-	if dir_err != nil {
-		return os_error_to_file_error(dir_err)
-	}
-	defer delete(staging, heap)
-	defer os.remove(staging)
-	temp := strings.concatenate({staging, "/output"}, heap)
-	defer delete(temp, heap)
-	defer os.remove(temp)
-	if err := os.write_entire_file(temp, data); err != nil {
-		return os_error_to_file_error(err)
-	}
-	if err := os.rename(temp, path); err != nil {
-		return os_error_to_file_error(err)
-	}
-	return .None
-}
-
-@(private = "file")
-os_error_to_file_error :: proc(err: os.Error) -> host.File_Error {
-	if errno, ok := os.is_platform_error(err); ok {
-		return errno_to_file_error(linux.Errno(errno))
-	}
-	#partial switch e in err {
-	case os.General_Error:
-		#partial switch e {
-		case .Not_Exist:
-			return .Not_Exists
-		case .Invalid_Path, .Invalid_File:
-			return .Invalid
-		}
-	}
-	return .Unknown
 }

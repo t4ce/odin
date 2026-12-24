@@ -1865,15 +1865,7 @@ lb_find_symbol_from_entity :: proc(
 		if found, ok := lb_lookup_entity_symbol(m, e); ok {
 			return found
 		}
-		use_libgcc := false
-		if e.pkg == m.info.runtime_package {
-			// The runtime versions reach the amd64 udivmod128 assembly template.
-			switch e.Procedure.link_name {
-			case "__divti3", "__udivti3", "__modti3", "__umodti3":
-				use_libgcc = true
-			}
-		}
-		p := lb_create_procedure(m, e, ignore_body = use_libgcc)
+		p := lb_create_procedure(m, e)
 		if p == nil {
 			// This is an unspecialized polymorphic procedure, which should not be codegen'd
 			return {}
