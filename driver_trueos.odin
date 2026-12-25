@@ -161,19 +161,28 @@ api_write :: proc(a: ^host.Api, stream: host.Stream, data: []u8) {
 	platform.write(1 if stream == .Stdout else 2, data)
 }
 
+@(private = "file")
+sdk_root_has_collections :: proc(dir: string) -> bool {
+	heap := runtime.heap_allocator()
+	base_path := strings.concatenate({dir, "/base"}, heap)
+	defer delete(base_path, heap)
+	core_path := strings.concatenate({dir, "/core"}, heap)
+	defer delete(core_path, heap)
+	_, base_err := platform.metadata(base_path, heap)
+	_, core_err := platform.metadata(core_path, heap)
+	return base_err == .None && core_err == .None
+}
+
 find_trueos_sdk_root :: proc(allocator: runtime.Allocator) -> (string, bool) {
 	root, ok := platform.current_dir(allocator)
 	if !ok do return "", false
+	if sdk_root_has_collections(root) do return root, true
 	entries, err := platform.list_dir(root, allocator, runtime.heap_allocator())
 	if err != .None do return "", false
 	for entry in entries {
 		if entry.kind != .Directory do continue
 		candidate := strings.concatenate({root, "/", entry.name}, allocator)
-		_, base_err := platform.metadata(strings.concatenate({candidate, "/base"}, runtime.heap_allocator()), runtime.heap_allocator())
-		_, core_err := platform.metadata(strings.concatenate({candidate, "/core"}, runtime.heap_allocator()), runtime.heap_allocator())
-		if base_err == .None && core_err == .None {
-			return candidate, true
-		}
+		if sdk_root_has_collections(candidate) do return candidate, true
 	}
 	return "", false
 }

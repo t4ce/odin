@@ -194,8 +194,18 @@ overlay(SDK / 'core/terminal', sdk / 'core/terminal')
 (sdk / 'core/terminal/terminal_trueos_freestanding.odin').write_text('''#+build freestanding
 package terminal
 
+foreign _ {
+	trueos_cabi_konsole_size :: proc "c" (cols, rows: ^u32) -> i32 ---
+}
+
 _is_terminal :: proc(f: $T) -> bool { return false }
-_get_terminal_size :: proc() -> (width, height: int, ok: bool) { return 0, 0, false }
+
+_get_terminal_size :: proc "contextless" () -> (width, height: int, ok: bool) {
+	cols, rows: u32
+	if trueos_cabi_konsole_size(&cols, &rows) != 0 do return 0, 0, false
+	if cols == 0 || rows == 0 do return 0, 0, false
+	return int(cols), int(rows), true
+}
 ''')
 
 if (sdk / 'core/path').is_symlink():
@@ -252,7 +262,12 @@ _file_stream_proc :: proc(stream_data: rawptr, mode: File_Stream_Mode, p: []byte
 	for {
 		observed := trueos_cabi_shell_attached_observe_v1()
 		got := trueos_cabi_shell_attached_read_v1(raw_data(p), uintptr(len(p)))
-		if got > 0 do return i64(got), nil
+		if got > 0 {
+			for i := 0; i < got; i += 1 {
+				if p[i] == '\\r' do p[i] = '\\n'
+			}
+			return i64(got), nil
+		}
 		if got < 0 do return 0, .Unknown
 		_ = trueos_cabi_shell_attached_wait_after_v1(observed, 1000)
 	}

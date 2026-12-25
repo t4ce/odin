@@ -137,7 +137,7 @@ tui_launch_example :: proc(demo: Demo, blueprint_path: string) -> bool {
 	defer delete(data, heap)
 	if platform.create_dir_all("common/odinc") != .None do return false
 	if platform.write_file_atomic(demo.launch_path, data, heap) != .None do return false
-	payload := strings.concatenate({"./", demo.launch_path, "\x00\x00headless"}, heap)
+	payload := strings.concatenate({"./", demo.launch_path, "\x00\x00sh3"}, heap)
 	defer delete(payload, heap)
 	return platform.launch_script(transmute([]u8)payload)
 }
