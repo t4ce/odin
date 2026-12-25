@@ -36,6 +36,8 @@ for name in (
     'embedded.odin',
     'trueos_tui.odin',
     'formatter.source',
+    'textlab.source',
+    'mathlab.source',
 ):
     shutil.copy2(ROOT / name, stage / name)
 for name in ('backend', 'checker', 'host', 'parser', 'pool'):

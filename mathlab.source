@@ -1,0 +1,37 @@
+package mathlab
+
+import "base:runtime"
+import "core:fmt"
+import "core:math"
+import "core:slice"
+
+foreign _ {
+	trueos_cabi_shell_attached_read_byte :: proc "c" () -> i32 ---
+	trueos_cabi_sleep_ms :: proc "c" (ms: u64) ---
+	trueos_cabi_blueprint_stop_control_v1 :: proc "c" (op: u32) -> i32 ---
+}
+
+main :: proc() {
+	context.allocator = runtime.heap_allocator()
+	context.temp_allocator = context.allocator
+
+	samples := [?]f64{72.5, 68.0, 75.25, 70.0, 69.75}
+	slice.sort(samples[:])
+	sum: f64
+	for sample in samples do sum += sample
+	mean := sum / f64(len(samples))
+	variance: f64
+	for sample in samples {
+		delta := sample - mean
+		variance += delta * delta
+	}
+	deviation := math.sqrt(variance / f64(len(samples)))
+	fmt.printf("mathlab: median=%.2f mean=%.3f sigma=%.3f\n", samples[len(samples) / 2], mean, deviation)
+	fmt.println("packages: core:fmt + core:math + core:slice")
+	fmt.println("Press any key to exit...")
+	for {
+		if trueos_cabi_blueprint_stop_control_v1(1) != 0 do return
+		if trueos_cabi_shell_attached_read_byte() >= 0 do return
+		trueos_cabi_sleep_ms(20)
+	}
+}
