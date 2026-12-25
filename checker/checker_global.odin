@@ -1633,7 +1633,7 @@ check_all_global_entities :: proc(c: ^Checker) {
 			"%d missing global dependencies\n",
 			sync.atomic_load(&g.missing_edges),
 		)
-		host.api->exit(1)
+		return
 	}
 
 	sync.atomic_store_explicit(&in_global_entity_stage, false, .Relaxed)

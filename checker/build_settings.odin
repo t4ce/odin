@@ -249,8 +249,8 @@ odin_root_dir :: proc() -> string {
 	}
 
 	a := permanent_allocator()
-	found, ok := host.api->getenv("ODIN_ROOT", a)
-	if ok {
+	found := host.integration.odin_root
+	if len(found) != 0 {
 		path := path_spelled_existing(a, found, nil)
 		if len(path) != 0 {
 			path, _ = strings.replace_all(path, "\\", "/", a)
@@ -290,7 +290,7 @@ path_to_fullpath :: proc(a: Allocator, s: string, ok_: ^bool) -> string {
 		return strings.clone(cached.result, a) or_else ""
 	}
 
-	p, p_ok := host.api->realpath(s, heap_allocator())
+	p, p_ok := host.source_realpath(s, heap_allocator())
 	defer delete(p, heap_allocator())
 	if !p_ok {
 		if ok_ != nil {ok_^ = false}
@@ -351,7 +351,7 @@ path_spelled_existing :: proc(
 		owned_absolute: string
 		defer delete(owned_absolute, heap_allocator())
 		if path[0] != '/' {
-			cwd, cwd_ok := host.api->cwd(heap_allocator())
+			cwd, cwd_ok := host.source_cwd(heap_allocator())
 			if cwd_ok && len(cwd) != 0 {
 				defer delete(cwd, heap_allocator())
 				sep := "" if cwd[len(cwd) - 1] == '/' else "/"
@@ -369,7 +369,7 @@ path_spelled_existing :: proc(
 		}
 	}
 	if ok_ != nil {
-		_, stat_err := host.api->stat(res)
+		_, stat_err := host.source_stat(res)
 		ok_^ = len(res) > 0 && stat_err == .None
 	}
 	return res
@@ -498,7 +498,7 @@ init_android_values :: proc(with_sdk: bool) {
 			host.eprintf(
 				"\tOdin uses ELF thread-local storage, which Android supports from API level 29\n",
 			)
-			host.api->exit(1)
+			return
 		} else {
 			host.eprintf(
 				"Warning: Invalid -minimum-os-version:%s for -subtarget:Android, defaulting to %s\n",
@@ -508,15 +508,9 @@ init_android_values :: proc(with_sdk: bool) {
 			bc.ODIN_ANDROID_API_LEVEL = 34
 		}
 	}
-	ndk, _ := host.api->getenv("ODIN_ANDROID_NDK", permanent_allocator())
-	bc.ODIN_ANDROID_NDK = normalize(ndk)
-	ndk_toolchain, _ := host.api->getenv(
-		"ODIN_ANDROID_NDK_TOOLCHAIN",
-		permanent_allocator(),
-	)
-	bc.ODIN_ANDROID_NDK_TOOLCHAIN = normalize(ndk_toolchain)
-	sdk, _ := host.api->getenv("ODIN_ANDROID_SDK", permanent_allocator())
-	bc.ODIN_ANDROID_SDK = normalize(sdk)
+	bc.ODIN_ANDROID_NDK = normalize(host.integration.android_ndk)
+	bc.ODIN_ANDROID_NDK_TOOLCHAIN = normalize(host.integration.android_ndk_toolchain)
+	bc.ODIN_ANDROID_SDK = normalize(host.integration.android_sdk)
 
 	if len(bc.ODIN_ANDROID_NDK) != 0 && len(bc.ODIN_ANDROID_NDK_TOOLCHAIN) == 0 {
 		// NOTE(bill): The NDK's host tools are always in a directory named for x86_64. On macOS they are
@@ -532,12 +526,12 @@ init_android_values :: proc(with_sdk: bool) {
 
 	if len(bc.ODIN_ANDROID_NDK) == 0 && !with_sdk {
 		host.eprintf("Error: ODIN_ANDROID_NDK not set\n")
-		host.api->exit(1)
+		return
 	}
 
 	if len(bc.ODIN_ANDROID_NDK_TOOLCHAIN) == 0 && !with_sdk {
 		host.eprintf("Error: ODIN_ANDROID_NDK not set\n")
-		host.api->exit(1)
+		return
 	}
 
 	#partial switch bc.metrics.arch {
@@ -571,7 +565,7 @@ init_android_values :: proc(with_sdk: bool) {
 			host.eprintf(
 				"Error: ODIN_ANDROID_SDK not set, which is required for -build-mode:executable for -subtarget:android",
 			)
-			host.api->exit(1)
+			return
 		}
 	}
 
@@ -693,8 +687,8 @@ normalize_minimum_os_version_string :: proc(version: string) -> string {
 init_build_context_error_pos_style :: proc() {
 	build_context.ODIN_ERROR_POS_STYLE = ErrorPosStyle_Default
 
-	found, ok := host.api->getenv("ODIN_ERROR_POS_STYLE", permanent_allocator())
-	if ok {
+	found := host.integration.error_pos_style
+	if len(found) != 0 {
 		kind := ErrorPosStyle_Default
 		style := found
 		for len(style) > 0 &&
@@ -728,7 +722,7 @@ init_build_context_error_pos_style :: proc() {
 			host.eprintf("\t\tpath(line:column) message\n")
 			host.eprintf("\t\"unix\"\n")
 			host.eprintf("\t\tpath:line:column: message\n")
-			host.api->exit(1)
+			return
 		}
 
 		build_context.ODIN_ERROR_POS_STYLE = kind
@@ -793,7 +787,7 @@ init_build_context :: proc(
 	if bc.disable_red_zone {
 		if is_arch_wasm() && bc.metrics.os == TargetOs_freestanding {
 			host.eprintf("-disable-red-zone is not supported on this target")
-			host.api->exit(1)
+			return
 		}
 	}
 
@@ -808,7 +802,7 @@ init_build_context :: proc(
 				host.eprintf(
 					"-no-rtti is only allowed on freestanding targets or '-bedrock'\n",
 				)
-				host.api->exit(1)
+				return
 			}
 		}
 	}
@@ -834,7 +828,7 @@ init_build_context :: proc(
 				host.eprintf("\t\tobject\n")
 				host.eprintf("\t\tassembly\n")
 				host.eprintf("\t\tllvm-ir\n")
-				host.api->exit(1)
+				return
 			}
 		}
 	}
@@ -923,7 +917,7 @@ init_build_context :: proc(
 	} else {
 		if bc.stack_protector != StackProtector_None {
 			host.eprintf("-stack-protector is not supported on this target\n")
-			host.api->exit(1)
+			return
 		}
 	}
 
@@ -1042,7 +1036,7 @@ init_build_context :: proc(
 			host.eprintf(
 				"-lto:thin is incompatible with -build-mode:asm and -build-mode:llvm-ir\n",
 			)
-			host.api->exit(1)
+			return
 		}
 		if bc.use_single_module {
 			host.eprintf(
@@ -1266,12 +1260,12 @@ init_build_paths :: proc(init_filename: string, out := "") -> bool {
 	// Turn given init path into a `Path`, which includes normalizing it into a full path.
 	main_path: Path
 	if len(init_filename) != 0 {
-		fullpath, resolved := host.api->realpath(init_filename, ha)
+		fullpath, resolved := host.source_realpath(init_filename, ha)
 		if !resolved {
 			if init_filename[0] == '/' {
 				fullpath = strings.clone(init_filename, ha) or_else ""
 			} else {
-				cwd, cwd_ok := host.api->cwd(ha)
+				cwd, cwd_ok := host.source_cwd(ha)
 				if cwd_ok {
 					fullpath = strings.concatenate({cwd, "/", init_filename}, ha)
 					delete(cwd, ha)

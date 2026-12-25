@@ -65,7 +65,7 @@ when !CONFINE {
 	) -> bool {
 		if h == nil || h.stat.is_dir || size < 0 do return false
 		if !h.loaded {
-			disk, err := host.api->read_file(h.path, h.allocator)
+			disk, err := host.source_read_file(h.path, h.allocator)
 			if err != .None do return false
 			h.data = disk
 			h.loaded = true
@@ -91,7 +91,7 @@ when !CONFINE {
 		out^ = CONFINE_NO_HANDLE
 		is_dir^ = false
 		if strings.index_byte(path, 0) >= 0 do return Confine_Invalid
-		st, err := host.api->stat(path)
+		st, err := host.source_stat(path)
 		#partial switch err {
 		case .None:
 		case .Not_Exists:
@@ -132,7 +132,7 @@ when !CONFINE {
 			return ReadDirectory_InvalidPath
 		}
 		a := heap_allocator()
-		entries, err := host.api->dir_read(dir, a)
+		entries, err := host.source_dir_read(dir, a)
 		defer delete(entries, a)
 		switch err {
 		case .None:

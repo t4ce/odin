@@ -1,0 +1,43 @@
+package odinc2
+
+import "host"
+
+Compile_Options :: struct {
+	build:                     bool,
+	project_name:              string,
+	pkg:                       string `args:"pos=0,required"`,
+	build_mode:                string,
+	out:                       string,
+	odin_swiftself:            bool `usage:"Pass the Odin context in R13 instead of using the pinned Odin ABI"`,
+	dev_first_proc:            [dynamic]string `usage:"Lower procedures whose name contains this before all others (repeatable)"`,
+	dev_only_procs:            bool `usage:"With -dev-first-proc, stop after lowering the matching procedures, before inlining; writes no object"`,
+	dev_inline:                bool `usage:"Inline direct calls after lowering all procedures"`,
+	dev_opt:                   string `usage:"Replace the bac pass set: comma-separated Opt_Flag names (Sccp,Local_Peeps,Mem_Opt,Loop_Opt,Widen,Inline) or none"`,
+	unsupported:               string,
+	show_stats:                bool `usage:"Print bac's optimisation statistics to stderr after writing the object"`,
+	file:                      bool,
+	no_entry_point:            bool,
+	disable_assert:            bool,
+	no_bounds_check:           bool,
+	target:                    string,
+	microarch:                 string,
+	target_features:           string,
+	parallelity:                host.Parallelity,
+	no_thread_local:           bool `usage:"Treat @(thread_local) globals as ordinary globals for a single-threaded target"`,
+	no_escape_analysis:        bool,
+	no_atomic_analysis:        bool,
+	max_error_count:           int,
+	export_semantics:          string,
+	export_semantics_file:     string,
+	export_semantics_for:      [dynamic]string,
+	collection:                [dynamic]string,
+	sandbox_root:              [dynamic]string,
+	define:                    map[string]string,
+	ignore_unused_defineables: bool,
+	ignore_warnings:           bool,
+	warnings_as_errors:        bool,
+	terse_errors:              bool,
+	json_errors:               bool,
+	error_pos_style:           string,
+}
+

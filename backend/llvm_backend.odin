@@ -2129,7 +2129,7 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	if m.dev_only_lowered != 0 {
 		host.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
 		if pool.show_stats do lb_log_worker_stats(pool)
-		host.api->exit(0)
+		return false
 	}
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
 	lb_add_foreign_library_paths(gen)

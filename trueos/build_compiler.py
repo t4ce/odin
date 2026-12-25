@@ -12,11 +12,21 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / 'trueos/build'
 
 
+def build_seed(stage, sdk):
+    (stage / 'sdk_seed.odin').write_text(
+        'package odinc2\n\n'
+        'SDK_ARCHIVE_PATH :: "odin-sources.tar.lz4"\n'
+        'SDK_ARCHIVE_ID :: "dev-2026-12a"\n'
+    )
+    print('Odin source archive: local apps/odinc/odin-sources.tar.lz4')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--odin', default=os.environ.get('ODIN', 'odin'))
     parser.add_argument('--sdk', type=Path)
     parser.add_argument('--embed-sdk', action='store_true')
+    parser.add_argument('--embed-vendor', action='store_true')
     args = parser.parse_args()
 
     odin = shutil.which(args.odin)
@@ -26,6 +36,7 @@ def main():
     sdk = sdk.resolve()
 
     subprocess.run(['python3', ROOT / 'trueos/prepare.py', sdk], check=True)
+    build_seed(BUILD / 'src', BUILD / 'sdk')
     raw = BUILD / 'odinc.raw.o'
     command = [
         odin, 'build', BUILD / 'src',
@@ -42,16 +53,6 @@ def main():
     packer = Path(os.environ.get('ODIN_SON_DIR', ROOT.parent / 'odin-son')) / 'trueos/package.py'
     blueprint = BUILD / 'odinc.bp'
     package = ['python3', packer, raw, blueprint]
-    if args.embed_sdk:
-        # Package the same disposable TRUEOS SDK used to build the compiler,
-        # including its freestanding fmt/runtime adapters. Materialize the
-        # overlay so the packer can validate every asset without directory
-        # symlinks leaving the SDK root.
-        package_sdk = BUILD / 'sdk-package'
-        if package_sdk.exists():
-            shutil.rmtree(package_sdk)
-        shutil.copytree(BUILD / 'sdk', package_sdk, symlinks=False)
-        package += ['--sdk', package_sdk]
     subprocess.run(package, check=True)
 
 

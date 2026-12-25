@@ -501,15 +501,15 @@ thread_pool_thread_proc :: proc(t: ^Thread) {
 internal_thread_proc :: proc(data: rawptr) {
 	t := (^Thread)(data)
 	context = t.pool.thread_context
+	// `thread_pool_init` may still shrink `pool.threads` until it releases us.
+	for sync.atomic_load_explicit(&t.pool.workers_released, .Acquire) == 0 {
+		sync.futex_wait((^sync.Futex)(&t.pool.workers_released), 0)
+	}
 	permanent_arena = t.permanent_arena
 	temporary_arena = t.temporary_arena
 	defer permanent_arena, temporary_arena = nil, nil
 	host.scratch_init(SCRATCH_RESERVE)
 	defer host.scratch_deinit()
-	// `thread_pool_init` may still shrink `pool.threads` until it releases us.
-	for sync.atomic_load_explicit(&t.pool.workers_released, .Acquire) == 0 {
-		sync.futex_wait((^sync.Futex)(&t.pool.workers_released), 0)
-	}
 	thread_pool_thread_proc(t)
 }
 
@@ -544,15 +544,18 @@ thread_init :: proc(pool: ^ThreadPool, t: ^Thread, idx: int) {
 @(private)
 thread_init_and_start :: proc(pool: ^ThreadPool, t: ^Thread, idx: int) -> bool {
 	thread_init(pool, t, idx)
-	thread_init_arenas(t)
 	ok: bool
 	t.handle, ok = host.api->thread_start(internal_thread_proc, t)
 	if !ok {
 		thread_queue_destroy(&t.queue)
-		thread_destroy_arenas(t)
 		t^ = {}
+		return false
 	}
-	return ok
+	// The worker waits on `workers_released`, so allocate its arenas only
+	// after the integration has accepted the thread. A host without thread
+	// support therefore costs no worker memory.
+	thread_init_arenas(t)
+	return true
 }
 
 // threading.cpp:670-681

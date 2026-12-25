@@ -28,6 +28,9 @@ foreign _ {
 	trueos_cabi_blueprint_terminal_surface_snapshot_v1 :: proc "c" (generation: ^u64, cols, rows: ^u32) -> i32 ---
 	trueos_cabi_shell_attached_read_byte :: proc "c" () -> i32 ---
 	trueos_cabi_sleep_ms :: proc "c" (ms: u64) ---
+	trueos_cabi_archive_unpack_start :: proc "c" (archive: rawptr, archive_len: uintptr, destination: rawptr, destination_len: uintptr) -> i32 ---
+	trueos_cabi_archive_status :: proc "c" (id: u32) -> i32 ---
+	trueos_cabi_archive_discard :: proc "c" (id: u32) -> i32 ---
 	trueos_time_monotonic_nanos :: proc "c" () -> u64 ---
 	trueos_time_unix_nanos :: proc "c" () -> u64 ---
 
@@ -248,6 +251,21 @@ terminal_snapshot :: proc(generation: ^u64, cols, rows: ^u32) -> bool {
 }
 read_key :: proc() -> i32 { return trueos_cabi_shell_attached_read_byte() }
 sleep_ms :: proc(ms: u64) { trueos_cabi_sleep_ms(ms) }
+
+unpack_archive :: proc(archive, destination: string) -> u32 {
+	id := trueos_cabi_archive_unpack_start(raw_data(archive), uintptr(len(archive)), raw_data(destination), uintptr(len(destination)))
+	return u32(id) if id > 0 else 0
+}
+
+wait_archive :: proc(id: u32) -> bool {
+	for {
+		code := trueos_cabi_archive_status(id)
+		if code == 1 do return true
+		if code != 0 do return false
+		poll_once()
+		sleep_ms(2)
+	}
+}
 monotonic_nanos :: proc() -> u64 { return trueos_time_monotonic_nanos() }
 unix_nanos :: proc() -> u64 { return trueos_time_unix_nanos() }
 

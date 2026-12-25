@@ -12,6 +12,21 @@ import "core:slice"
 
 LB_AMD64_SWIFTSELF_CC :: len(amd64.CC_TABLE)
 
+// A hosted compiler can reserve gigabytes of virtual address space for these
+// arenas. Freestanding TRUEOS currently backs a reserve eagerly from its
+// Blueprint heap. Size the one-procedure working set to fit that heap and
+// reuse an emission block until one of its six streams is nearly full.
+LB_ABI_ARENA_RESERVE :: 4 << 20 when ODIN_OS == .Freestanding else 1 << 30
+LB_ABI_ARENA_MIN_FREE :: 512 << 10 when ODIN_OS == .Freestanding else 16 << 20
+
+LB_ABI_BODY_GRAPH_RESERVE :: 8 << 20 when ODIN_OS == .Freestanding else 64 << 20
+LB_ABI_BODY_META_RESERVE :: 8 << 20 when ODIN_OS == .Freestanding else 64 << 20
+LB_ABI_BODY_TEMP_RESERVE :: 4 << 20 when ODIN_OS == .Freestanding else 1 << 30
+
+LB_ABI_BODY_GRAPH_KEEP :: 4 << 20 when ODIN_OS == .Freestanding else 8 << 20
+LB_ABI_BODY_META_KEEP :: 2 << 20 when ODIN_OS == .Freestanding else 4 << 20
+LB_ABI_BODY_TEMP_KEEP :: 2 << 20 when ODIN_OS == .Freestanding else 16 << 20
+
 lbFunctionType :: struct {
 	args:        []lbAbiValue,
 	result:      lbAbiValue,
@@ -930,12 +945,12 @@ lbAbiBodyStorage :: struct {
 }
 
 lb_abi_init_body_storage :: proc(body: ^lbAbiBodyStorage) {
-	graph_err := host.arena_init(&body.graph, 64 * 1024 * 1024)
+	graph_err := host.arena_init(&body.graph, LB_ABI_BODY_GRAPH_RESERVE)
 	assert(graph_err == nil)
-	meta_err := host.arena_init(&body.meta, 64 * 1024 * 1024)
+	meta_err := host.arena_init(&body.meta, LB_ABI_BODY_META_RESERVE)
 	assert(meta_err == nil)
 	for &temp in body.temps {
-		err := host.arena_init(&temp, 1 << 30)
+		err := host.arena_init(&temp, LB_ABI_BODY_TEMP_RESERVE)
 		assert(err == nil)
 	}
 }
@@ -947,9 +962,9 @@ lb_abi_destroy_body_storage :: proc(body: ^lbAbiBodyStorage) {
 }
 
 lb_abi_reset_body_storage :: proc(body: ^lbAbiBodyStorage) {
-	reset(&body.graph, 8 << 20)
-	reset(&body.meta, 4 << 20)
-	for &temp in body.temps do reset(&temp, 16 << 20)
+	reset(&body.graph, LB_ABI_BODY_GRAPH_KEEP)
+	reset(&body.meta, LB_ABI_BODY_META_KEEP)
+	for &temp in body.temps do reset(&temp, LB_ABI_BODY_TEMP_KEEP)
 
 	reset :: proc(arena: ^arna.Allocator, keep: uint) {
 		host.arena_reset(arena, false)
@@ -1128,14 +1143,16 @@ lb_abi_emit_body :: proc(
 	block := storage.current
 	need_block := block == nil
 	if !need_block {
-		for &arena in block.arenas do need_block |= arena.reserved - arena.pos < 16 << 20
+		for &arena in block.arenas {
+			need_block |= arena.reserved - arena.pos < LB_ABI_ARENA_MIN_FREE
+		}
 	}
 	if need_block {
 		block = new(lbAbiEmitBlock, checker.heap_allocator())
 		block.prev = storage.current
 		storage.current = block
 		for &arena in block.arenas {
-			err := host.arena_init(&arena, 1 << 30)
+			err := host.arena_init(&arena, LB_ABI_ARENA_RESERVE)
 			assert(err == nil)
 		}
 	}

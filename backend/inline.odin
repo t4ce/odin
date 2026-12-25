@@ -134,7 +134,7 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 	}
 	peak_stencil_bytes = max(peak_stencil_bytes, stencil_bytes)
 	if dev_inline {
-		if _, enabled := host.api->getenv("ODINC2_INLINE_STATS", context.allocator); enabled {
+		if host.integration.profile_backend_inline {
 			host.eprintf(
 				"odinc2 inline: call sites inlined: %d; procedures with stencils: %d; procedures dropped: 0; peak stencil bytes: %d%s\n",
 				inline_count,

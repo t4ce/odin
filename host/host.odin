@@ -11,32 +11,6 @@ Stream :: enum u8 {
 	Stdout,
 	Stderr,
 }
-File_Error :: enum u8 {
-	None,
-	Not_Exists, // also a non-directory path component
-	Not_Dir,
-	Permission,
-	Invalid,
-	Unknown,
-}
-Stat :: struct {
-	size:         i64,
-	is_dir:       bool,
-	identity:     File_Identity,
-	has_identity: bool,
-}
-// A stable object identity, independent of path spelling. Linux maps this to
-// (device, inode); TRUEOS maps it to (root_id, file_id).
-File_Identity :: struct {
-	domain: u64,
-	record: u64,
-}
-Dir_Entry :: struct {
-	name:   string, // base name
-	size:   i64, // symlinks followed; dangling links are omitted
-	is_dir: bool,
-}
-
 Api :: struct {
 	// General purpose heap.
 	allocator:     runtime.Allocator,
@@ -46,9 +20,6 @@ Api :: struct {
 	release:       proc(a: ^Api, ptr: rawptr, size: uint),
 	// Must be safe to call concurrently; one call is one message.
 	write:         proc(a: ^Api, stream: Stream, data: []u8),
-	is_terminal:   proc(a: ^Api, stream: Stream) -> bool,
-	exit:          proc(a: ^Api, code: int) -> !,
-	getenv:        proc(a: ^Api, name: string, allocator: runtime.Allocator) -> (value: string, ok: bool),
 	cpu_count:     proc(a: ^Api) -> int,
 	// Wall clock, nanoseconds since the unix epoch.
 	time_now:      proc(a: ^Api) -> i64,
@@ -61,29 +32,18 @@ Api :: struct {
 	thread_start:  proc(a: ^Api, entry: proc(data: rawptr), data: rawptr) -> (t: Thread, ok: bool),
 	// Waits for the thread to finish and releases it.
 	thread_join:   proc(a: ^Api, t: Thread),
-	cwd:           proc(a: ^Api, allocator: runtime.Allocator) -> (path: string, ok: bool),
-	realpath:      proc(a: ^Api, path: string, allocator: runtime.Allocator) -> (path_out: string, ok: bool),
-	// Follows symlinks.
-	stat:          proc(a: ^Api, path: string) -> (Stat, File_Error),
-	// Reads one complete regular file. The buffer belongs to the caller and is
-	// released with `allocator`; no open-file state crosses the host boundary.
-	read_file:     proc(a: ^Api, path: string, allocator: runtime.Allocator) -> ([]u8, File_Error),
-	// Excludes . and .., unsorted.
-	dir_read:      proc(a: ^Api, path: string, allocator: runtime.Allocator) -> ([]Dir_Entry, File_Error),
-	// Replaces `path` atomically (temporary file and rename).
-	write_file:    proc(a: ^Api, path: string, data: []u8) -> File_Error,
 }
 
 // Set by the driver before anything else runs.
 api: ^Api
 
 path_exists :: proc(path: string) -> bool {
-	_, err := api->stat(path)
+	_, err := source_stat(path)
 	return err == .None
 }
 
 path_is_directory :: proc(path: string) -> bool {
-	st, err := api->stat(path)
+	st, err := source_stat(path)
 	return err == .None && st.is_dir
 }
 

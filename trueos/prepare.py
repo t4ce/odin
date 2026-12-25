@@ -27,6 +27,9 @@ stage.mkdir(parents=True)
 
 for name in (
     'main.odin',
+    'compile_options.odin',
+    'driver_artifacts.odin',
+    'driver_cli.odin',
     'driver_linux.odin',
     'driver_trueos.odin',
     'embedded.odin',
@@ -63,6 +66,29 @@ overlay(SDK / 'core', sdk / 'core', ('fmt',))
 shutil.copy2(ODIN_SON_TRUEOS / 'runtime.odin', sdk / 'base/runtime/os_specific_freestanding.odin')
 shutil.copy2(ODIN_SON_TRUEOS / 'heap.odin', sdk / 'base/runtime/heap_allocator_other.odin')
 shutil.copy2(ODIN_SON_TRUEOS / 'fmt.odin', sdk / 'core/fmt/fmt_trueos.odin')
+
+# A freestanding assertion must still identify itself. Upstream deliberately
+# leaves this branch empty and immediately traps, which turns every compiler
+# assertion into an unexplained #UD. TRUEOS already provides stderr_write via
+# odin-son's runtime, so use the normal source location and message printer.
+runtime_core = sdk / 'base/runtime/core.odin'
+runtime_core_text = runtime_core.read_text()
+no_assert_message = '''when ODIN_OS == .Freestanding {
+		// Do nothing
+	} else {'''
+print_assert_message = '''when ODIN_OS == .Freestanding {
+		print_caller_location(loc)
+		print_string(" ")
+		print_string(prefix)
+		if len(message) > 0 {
+			print_string(": ")
+			print_string(message)
+		}
+		print_byte('\\n')
+	} else {'''
+if no_assert_message not in runtime_core_text:
+    raise SystemExit('runtime freestanding assertion adapter no longer matches upstream')
+runtime_core.write_text(runtime_core_text.replace(no_assert_message, print_assert_message, 1))
 
 # The compiler's big-number paths use u128 division. Avoid x86-64 assembly
 # templates here: the TRUEOS code-generation profile does not execute them.

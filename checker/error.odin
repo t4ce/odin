@@ -590,7 +590,8 @@ error_va :: proc(pos, end: TokenPos, fmt: cstring, va: []any) {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		host.api->exit(1)
+		mutex_unlock(&global_error_collector.mutex)
+		return
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -674,7 +675,8 @@ error_no_newline_va :: proc(pos: TokenPos, fmt: cstring, va: []any) {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		host.api->exit(1)
+		mutex_unlock(&global_error_collector.mutex)
+		return
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -703,7 +705,8 @@ syntax_error_va :: proc(pos, end: TokenPos, fmt: cstring, va: []any) {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		host.api->exit(1)
+		mutex_unlock(&global_error_collector.mutex)
+		return
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -745,7 +748,8 @@ syntax_error_with_verbose_va :: proc(
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		host.api->exit(1)
+		mutex_unlock(&global_error_collector.mutex)
+		return
 	}
 	push_error_value(pos, ErrorValue_Error)
 	if pos.line == 0 {
@@ -867,7 +871,6 @@ compiler_error :: proc(fmt: cstring, args: ..any) {
 	host.eprintf("Internal Compiler Error: %s\n", text)
 	delete(text, heap_allocator())
 	intrinsics.debug_trap()
-	host.api->exit(1)
 }
 
 release_held_errors :: proc() {
@@ -893,14 +896,14 @@ release_held_errors :: proc() {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		host.api->exit(1)
+		mutex_unlock(&global_error_collector.mutex)
+		return
 	}
 }
 exit_with_errors :: proc() {
 	if any_errors() || any_warnings() {
 		print_all_errors()
 	}
-	host.api->exit(1)
 }
 
 error_article_table := [][2]string {

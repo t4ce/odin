@@ -835,11 +835,12 @@ export_semantics :: proc(c: ^Checker) {
 	sw_array_end(&w)
 	sw_map_end(&w)
 
-	if host.api->write_file(build_context.export_semantics_file, w.buf[:]) != .None {
+	kind := host.Artifact_Kind.Semantics_JSON
+	if build_context.export_semantics_format == SemanticsFormat_Cbor do kind = .Semantics_CBOR
+	if !host.emit_artifact(kind, w.buf[:]) {
 		error(
 			TokenPos{},
-			"Unable to create the semantics file '%s'",
-			build_context.export_semantics_file,
+			"Unable to emit the semantics artifact",
 		)
 		return
 	}

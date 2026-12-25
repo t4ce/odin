@@ -1,12 +1,30 @@
 package formatter
 
+import "base:runtime"
 import "core:fmt"
+
+foreign _ {
+	trueos_cabi_shell_attached_read_byte :: proc "c" () -> i32 ---
+	trueos_cabi_sleep_ms :: proc "c" (ms: u64) ---
+	trueos_cabi_blueprint_stop_control_v1 :: proc "c" (op: u32) -> i32 ---
+}
 
 format_report :: proc(name: string, count: int, ratio: f64) {
 	fmt.printf("%s: %d entries, %.2f%% complete\n", name, count, ratio)
 }
 
 main :: proc() {
+	// Freestanding binaries default to a nil allocator. Formatting allocates
+	// its output string, so install TRUEOS's sys_alloc-backed heap first.
+	context.allocator = runtime.heap_allocator()
+	context.temp_allocator = context.allocator
+
 	fmt.println("odinc formatter example")
 	format_report("formatter", 7, 87.5)
+	fmt.println("Press any key to exit...")
+	for {
+		if trueos_cabi_blueprint_stop_control_v1(1) != 0 do return
+		if trueos_cabi_shell_attached_read_byte() >= 0 do return
+		trueos_cabi_sleep_ms(20)
+	}
 }

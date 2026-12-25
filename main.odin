@@ -3,60 +3,14 @@ package odinc2
 import jobs "pool"
 import "backend"
 import "checker"
-import "core:flags"
 import "core:fmt"
 import "core:strings"
 import "host"
 import "vendored/odin-son/utils/arna"
 
-Command_Flags :: struct {
-	pkg:                       string `args:"pos=0,required"`,
-	build_mode:                string,
-	out:                       string,
-	odin_swiftself:            bool `usage:"Pass the Odin context in R13 instead of using the pinned Odin ABI"`,
-	dev_first_proc:            [dynamic]string `usage:"Lower procedures whose name contains this before all others (repeatable)"`,
-	dev_only_procs:            bool `usage:"With -dev-first-proc, stop after lowering the matching procedures, before inlining; writes no object"`,
-	dev_inline:                bool `usage:"Inline direct calls after lowering all procedures"`,
-	dev_opt:                   string `usage:"Replace the bac pass set: comma-separated Opt_Flag names (Sccp,Local_Peeps,Mem_Opt,Loop_Opt,Widen,Inline) or none"`,
-	unsupported:               string,
-	show_stats:                bool `usage:"Print bac's optimisation statistics to stderr after writing the object"`,
-	file:                      bool,
-	no_entry_point:            bool,
-	disable_assert:            bool,
-	no_bounds_check:           bool,
-	target:                    string,
-	microarch:                 string,
-	target_features:           string,
-	thread_count:              int,
-	no_threaded_checker:       bool,
-	no_thread_local:           bool `usage:"Treat @(thread_local) globals as ordinary globals for a single-threaded target"`,
-	no_escape_analysis:        bool,
-	no_atomic_analysis:        bool,
-	max_error_count:           int,
-	export_semantics:          string,
-	export_semantics_file:     string,
-	export_semantics_for:      [dynamic]string,
-	collection:                [dynamic]string,
-	sandbox_root:              [dynamic]string,
-	define:                    map[string]string,
-	ignore_unused_defineables: bool,
-	ignore_warnings:           bool,
-	warnings_as_errors:        bool,
-	terse_errors:              bool,
-	json_errors:               bool,
-	error_pos_style:           string,
-}
 
-run :: proc(args: []string) -> int {
-	if len(args) == 0 || (args[0] != "check" && args[0] != "build") {
-		fmt.eprintln("Usage: odinc2 check <package-or-file> [flags]")
-		fmt.eprintln(
-			"       odinc2 build <package-or-file> -build-mode:obj [flags]",
-		)
-		return 1
-	}
-	build := args[0] == "build"
-
+compile :: proc(options: Compile_Options) -> int {
+	build := options.build
 	permanent, temporary: arna.Allocator
 	if host.arena_init(&permanent, jobs.PERMANENT_ARENA_RESERVE) != nil ||
 	   host.arena_init(&temporary, jobs.TEMPORARY_ARENA_RESERVE) != nil {
@@ -79,105 +33,35 @@ run :: proc(args: []string) -> int {
 
 	checker.init_string_interner()
 	checker.init_global_error_collector()
-	init_terminal()
-	root, root_env_set := host.api->getenv("ODIN_ROOT", context.allocator)
-	if root_env_set && !host.path_is_directory(root) {
-		if host.path_exists(root) {
-			fmt.eprintf("Invalid ODIN_ROOT, expected a directory, got %s\n", root)
-		} else {
-			fmt.eprintf(
-				"Invalid ODIN_ROOT, directory does not exist, got %s\n",
-				root,
-			)
-		}
-		return 1
-	}
-	root = checker.odin_root_dir()
-	if root == "" {
-		fmt.eprintln("Cannot find the Odin root directory; set ODIN_ROOT")
-		return 1
-	}
-	for name in ([?]string{"base", "core"}) {
-		path := checker.get_fullpath_relative(context.allocator, root, name, nil)
-		if !host.path_is_directory(path) {
-			fmt.eprintf(
-				"Cannot find the library collection '%s'. Is the ODIN_ROOT set up correctly?\n",
-				name,
-			)
-			return 1
-		}
-		checker.add_library_collection(name, path)
+	bc := &checker.build_context
+	bc.has_ansi_terminal_colours = host.integration.ansi_colors
+	for collection in host.integration.library_collections {
+		checker.add_library_collection(collection.name, collection.path)
 	}
 
-	bc := &checker.build_context
 	checker.map_init(&bc.defined_values)
 	bc.export_semantics_for.allocator = context.allocator
 	bc.sandbox_roots.allocator = context.allocator
+	for root in host.integration.sandbox_roots do append(&bc.sandbox_roots, root)
 	checker.init_build_context_error_pos_style()
 	bc.command_kind = checker.Command_check
 	if build {
 		bc.command_kind = checker.Command_build
 		bc.build_mode = checker.BuildMode_Object
 	}
-	bc.command = args[0]
+	bc.command = "build" if build else "check"
 	bc.no_output_files = !build
 	bc.did_you_mean_limit = checker.DEFAULT_DID_YOU_MEAN_LIMIT
 	checker.string_set_init(&bc.custom_attributes)
 	checker.string_set_init(&bc.vet_packages)
+	checker.string_set_init(&bc.target_features_set, 1024)
+	bc.ODIN_BUILD_PROJECT_NAME = options.project_name
 
-	options := Command_Flags {
-		max_error_count    = checker.DEFAULT_MAX_ERROR_COLLECTOR_COUNT,
-		no_escape_analysis = true,
-		no_atomic_analysis = true,
-	}
-	if err := flags.parse(&options, args[1:], .Odin); err != nil {
-		flags.print_errors(
-			Command_Flags,
-			err,
-			fmt.tprintf("odinc2 %s", args[0]),
-			.Odin,
-		)
-		_, help := err.(flags.Help_Request)
-		return 0 if help else 1
-	}
-	if build {
-		if options.build_mode != "obj" {
-			fmt.eprintln("odinc2 build requires -build-mode:obj")
-			return 1
-		}
-		if options.unsupported != "" && options.unsupported != "error" {
-			fmt.eprintln("Invalid -unsupported mode; expected 'error'")
-			return 1
-		}
-	} else if options.build_mode != "" ||
-	   options.out != "" ||
-	   options.odin_swiftself ||
-	   len(options.dev_first_proc) != 0 ||
-	   options.dev_only_procs ||
-	   options.dev_inline ||
-	   options.dev_opt != "" ||
-	   options.unsupported != "" ||
-	   options.no_thread_local ||
-	   options.show_stats {
-		fmt.eprintln(
-			"-build-mode, -out, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt, -unsupported and -show-stats are build flags",
-		)
-		return 1
-	}
 	target, flags_ok := apply_flags(options)
 	if !flags_ok {return 1}
 
-	init_filename, path_ok := resolve_initial_package(options.pkg, options.file)
-	if !path_ok {return 1}
+	init_filename := options.pkg
 
-	for name in ([?]string{"vendor", "shared"}) {
-		if !checker.find_library_collection_path(name, nil) {
-			checker.add_library_collection(
-				name,
-				checker.get_fullpath_relative(context.allocator, root, name, nil),
-			)
-		}
-	}
 	checker.init_build_context(target, checker.Subtarget_Default)
 	if build &&
 	   (bc.metrics.arch != checker.TargetArch_amd64 ||
@@ -186,22 +70,18 @@ run :: proc(args: []string) -> int {
 		fmt.eprintln("odinc2 build supports Linux amd64 and freestanding amd64")
 		return 1
 	}
-	if !checker.init_build_paths(init_filename, options.out) ||
-	   !init_target_features() {
+	if !init_target_features() {
 		return 1
 	}
 
-	thread_count := jobs.thread_count(options.thread_count) or_else 0
-	if thread_count == 0 {
-		return 1
-	}
-	bc.thread_count = thread_count
+	requested_parallelity := host.parallelity_lanes(options.parallelity)
+	bc.thread_count = requested_parallelity
 	// main.cpp:4853-4854: one pool for the whole compile. This thread is thread 0
 	// and works whenever it waits; the others persist until the deferred destroy.
 	checker.init_global_thread_pool()
 	defer checker.thread_pool_destroy(&checker.global_thread_pool)
 	// The pool may have started fewer threads than asked for.
-	thread_count = bc.thread_count
+	thread_count := bc.thread_count
 	checker.init_universal()
 
 	parser := checker.permanent_alloc_item(checker.Parser)
@@ -221,13 +101,6 @@ run :: proc(args: []string) -> int {
 		return 1
 	}
 	if build {
-		if output_overwrites_an_input(parser) {
-			return 1
-		}
-		out := checker.path_to_string(
-			context.allocator,
-			bc.build_paths[checker.BuildPath_Output],
-		)
 		backend.dev_first_procs = options.dev_first_proc[:]
 		backend.dev_only_procs = options.dev_only_procs
 		backend.dev_inline = options.dev_inline
@@ -235,7 +108,6 @@ run :: proc(args: []string) -> int {
 		backend.show_stats = options.show_stats
 		if !backend.build_object(
 			c,
-			out,
 			options.unsupported == "error",
 			thread_count,
 			options.odin_swiftself,
@@ -247,14 +119,13 @@ run :: proc(args: []string) -> int {
 }
 
 apply_flags :: proc(
-	options: Command_Flags,
+	options: Compile_Options,
 ) -> (
 	target: ^checker.TargetMetrics,
 	ok: bool,
 ) {
 	bc := &checker.build_context
 	bc.no_entry_point = options.no_entry_point
-	bc.no_threaded_checker = options.no_threaded_checker
 	bc.no_thread_local = options.no_thread_local
 	bc.ignore_unused_defineables = options.ignore_unused_defineables
 	bc.ignore_warnings = options.ignore_warnings
@@ -275,11 +146,8 @@ apply_flags :: proc(
 		return
 	}
 	bc.max_error_count = options.max_error_count
-	if options.thread_count < 0 {
-		fmt.eprintln("-thread-count expected a positive non-zero number")
-		return
-	}
-	bc.thread_count = options.thread_count
+	bc.thread_count = host.parallelity_lanes(options.parallelity)
+	bc.no_threaded_checker = false
 	if options.ignore_warnings && options.warnings_as_errors {
 		fmt.eprintln("-ignore-warnings cannot be used with -warnings-as-errors")
 		return
@@ -320,21 +188,6 @@ apply_flags :: proc(
 		return
 	}
 	if bc.export_semantics_format != checker.SemanticsFormat_Invalid {
-		if options.export_semantics_file == "" {
-			fmt.eprintln("No semantics file specified with `-export-semantics-file`")
-			return
-		}
-		bc.export_semantics_file = checker.path_to_full_path(
-			context.allocator,
-			options.export_semantics_file,
-		)
-		if bc.export_semantics_file == "" {
-			fmt.eprintf(
-				"Invalid -export-semantics-file path, got %s\n",
-				options.export_semantics_file,
-			)
-			return
-		}
 		for path in options.export_semantics_for {
 			append(
 				&bc.export_semantics_for,
@@ -343,58 +196,6 @@ apply_flags :: proc(
 		}
 	}
 
-	for spec in options.collection {
-		name, _, path := strings.partition(spec, "=")
-		if name == "" || path == "" {
-			fmt.eprintf("Expected 'name=path', got '%s'\n", spec)
-			return
-		}
-		if !checker.string_is_valid_identifier(name) {
-			fmt.eprintf(
-				"Library collection name '%s' must be a valid identifier\n",
-				name,
-			)
-			return
-		}
-		if name == "_" {
-			fmt.eprintln("Library collection name cannot be an underscore")
-			return
-		}
-		if name == "system" {
-			fmt.eprintln("Library collection name 'system' is reserved")
-			return
-		}
-		prev_path: string
-		if checker.find_library_collection_path(name, &prev_path) {
-			fmt.eprintf(
-				"Library collection '%s' already exists with path '%s'\n",
-				name,
-				prev_path,
-			)
-			return
-		}
-		fullpath := checker.path_spelled_existing(context.allocator, path, nil)
-		if !host.path_is_directory(fullpath) {
-			fmt.eprintf(
-				"Library collection '%s' path must be a directory, got '%s'\n",
-				name,
-				fullpath if fullpath != "" else path,
-			)
-			return
-		}
-		checker.add_library_collection(name, fullpath)
-	}
-	for path in options.sandbox_root {
-		fullpath := checker.path_spelled_existing(context.allocator, path, nil)
-		if !host.path_is_directory(fullpath) {
-			fmt.eprintf(
-				"-sandbox-root must be a directory, got '%s'\n",
-				fullpath if fullpath != "" else path,
-			)
-			return
-		}
-		append(&bc.sandbox_roots, fullpath)
-	}
 	for key, value in options.define {
 		if !checker.string_is_valid_identifier(key) {
 			fmt.eprintf(
@@ -436,67 +237,6 @@ apply_flags :: proc(
 	return target, true
 }
 
-resolve_initial_package :: proc(
-	path: string,
-	single_file: bool,
-) -> (
-	string,
-	bool,
-) {
-	if path != "" && host.path_is_directory(path) {
-		return path, true
-	}
-	if single_file {
-		if !strings.has_suffix(path, ".odin") {
-			fmt.eprintf(
-				"Expected either a directory or a .odin file, got '%s'\n",
-				path,
-			)
-		} else if !host.path_exists(path) {
-			fmt.eprintf("The file '%s' was not found.\n", path)
-		} else {
-			return path, true
-		}
-		return "", false
-	}
-
-	collection, _, relative_path := strings.partition(path, ":")
-	if collection != "" && relative_path != "" {
-		if collection == "core" &&
-		   (strings.has_prefix(relative_path, "runtime") ||
-				   strings.has_prefix(relative_path, "intrinsics") ||
-				   strings.has_prefix(relative_path, "builtin")) {
-			collection = "base"
-		}
-		base: string
-		if checker.find_library_collection_path(collection, &base) {
-			fullpath := checker.get_fullpath_relative(
-				context.allocator,
-				base,
-				relative_path,
-				nil,
-			)
-			if host.path_is_directory(fullpath) {
-				return fullpath, true
-			}
-		}
-	}
-
-	command := checker.build_context.command
-	fmt.eprintf(
-		"ERROR: `odinc2 %s` takes a package/directory as its first argument.\n",
-		command,
-	)
-	if host.path_exists(path) {
-		fmt.eprintf("Did you mean `odinc2 %s %s -file`?\n", command, path)
-		fmt.eprintln(
-			"The `-file` flag tells it to treat a file as a self-contained package.",
-		)
-	} else {
-		fmt.eprintf("The file '%s' was not found.\n", path)
-	}
-	return "", false
-}
 
 init_target_features :: proc() -> bool {
 	bc := &checker.build_context
@@ -583,19 +323,6 @@ init_target_features :: proc() -> bool {
 	return true
 }
 
-init_terminal :: proc() {
-	if _, set := host.api->getenv("NO_COLOR", context.temp_allocator); set {
-		return
-	}
-	_, forced := host.api->getenv("FORCE_COLOR", context.temp_allocator)
-	term, _ := host.api->getenv("TERM", context.temp_allocator)
-	odin_terminal, _ := host.api->getenv("ODIN_TERMINAL", context.temp_allocator)
-	checker.build_context.has_ansi_terminal_colours =
-		forced ||
-		(term != "dumb" && host.api->is_terminal(.Stderr)) ||
-		strings.equal_fold(odin_terminal, "ansi")
-}
-
 Frontend :: struct {
 	c:             ^checker.Checker,
 	init_filename: string,
@@ -610,7 +337,7 @@ run_frontend :: proc(frontend: ^Frontend) {
 	// main.cpp:4876
 	parser.package_parsed_proc = checker.check_collect_package_entities_worker_proc
 
-	_, profile := host.api->getenv("ODINC2_FRONTEND_STATS", context.allocator)
+	profile := host.integration.profile_frontend
 	start: host.Tick
 	if profile do start = host.tick_now()
 	if checker.parse_packages(parser, frontend.init_filename) != checker.ParseFile_None {
@@ -640,37 +367,3 @@ run_frontend :: proc(frontend: ^Frontend) {
 	if profile do fmt.eprintf("[frontend] check=%v\n", host.tick_since(start))
 }
 
-output_overwrites_an_input :: proc(p: ^checker.Parser) -> bool {
-	bc := &checker.build_context
-	if len(bc.build_paths) <= int(checker.BuildPath_Output) {
-		return false
-	}
-	out := &bc.build_paths[checker.BuildPath_Output]
-	if len(out.name) == 0 {
-		return false
-	}
-	heap := checker.heap_allocator()
-	output_file := checker.path_to_string(heap, out^)
-	defer delete(output_file, heap)
-	out_stat, err := host.api->stat(output_file)
-	if err != .None || !out_stat.has_identity {
-		return false
-	}
-	for pkg in p.packages {
-		for f in pkg.files {
-			st, stat_err := host.api->stat(f.fullpath)
-			if stat_err == .None {
-				same := st.has_identity && st.identity == out_stat.identity
-				if same {
-					fmt.eprintf(
-						"Output path %s would overwrite the input %s.\n",
-						output_file,
-						f.fullpath,
-					)
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
