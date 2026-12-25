@@ -46,6 +46,10 @@ def main():
         '-disable-red-zone',
         '-reloc-mode:pic',
         '-use-single-module',
+        '-o:aggressive',
+        '-microarch:raptorlake',
+        '-no-bounds-check',
+        '-disable-assert',
         f'-out:{raw}',
     ]
     subprocess.run(command, check=True, env=dict(os.environ, ODIN_ROOT=BUILD / 'sdk'))

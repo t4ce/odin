@@ -1,13 +1,9 @@
 package formatter
 
 import "base:runtime"
+import "core:bufio"
 import "core:fmt"
-
-foreign _ {
-	trueos_cabi_shell_attached_read_byte :: proc "c" () -> i32 ---
-	trueos_cabi_sleep_ms :: proc "c" (ms: u64) ---
-	trueos_cabi_blueprint_stop_control_v1 :: proc "c" (op: u32) -> i32 ---
-}
+import "core:os"
 
 format_report :: proc(name: string, count: int, ratio: f64) {
 	fmt.printf("%s: %d entries, %.2f%% complete\n", name, count, ratio)
@@ -21,10 +17,9 @@ main :: proc() {
 
 	fmt.println("odinc formatter example")
 	format_report("formatter", 7, 87.5)
-	fmt.println("Press any key to exit...")
-	for {
-		if trueos_cabi_blueprint_stop_control_v1(1) != 0 do return
-		if trueos_cabi_shell_attached_read_byte() >= 0 do return
-		trueos_cabi_sleep_ms(20)
-	}
+	fmt.println("Press Enter to exit...")
+	reader: bufio.Reader
+	bufio.reader_init(&reader, os.to_reader(os.stdin))
+	defer bufio.reader_destroy(&reader)
+	_, _ = bufio.reader_read_string(&reader, '\n')
 }

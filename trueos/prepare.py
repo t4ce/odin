@@ -169,6 +169,7 @@ overlay(SDK / 'core/thread', sdk / 'core/thread')
 package thread
 
 import "base:runtime"
+import "core:io"
 import "core:time"
 
 _IS_SUPPORTED :: false
@@ -215,11 +216,15 @@ overlay(SDK / 'core/os', sdk / 'core/os')
 package os
 
 import "base:runtime"
+import "core:io"
 import "core:time"
 
 foreign _ {
 	trueos_cabi_thread_available_parallelism :: proc "c" () -> int ---
 	trueos_cabi_thread_current_id            :: proc "c" () -> int ---
+	trueos_cabi_shell_attached_read_v1         :: proc "c" (out_ptr: rawptr, out_cap: uintptr) -> int ---
+	trueos_cabi_shell_attached_observe_v1       :: proc "c" () -> u32 ---
+	trueos_cabi_shell_attached_wait_after_v1    :: proc "c" (observed: u32, timeout_ms: u64) -> i32 ---
 }
 
 _Path_Separator        :: '/'
@@ -238,6 +243,28 @@ File_Impl :: struct {
 
 Read_Directory_Iterator_Impl :: struct {
 	index: int,
+}
+
+@(private="package")
+_file_stream_proc :: proc(stream_data: rawptr, mode: File_Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From, allocator: runtime.Allocator) -> (n: i64, err: Error) {
+	if mode != .Read do return 0, .Unsupported
+	if len(p) == 0 do return 0, nil
+	for {
+		observed := trueos_cabi_shell_attached_observe_v1()
+		got := trueos_cabi_shell_attached_read_v1(raw_data(p), uintptr(len(p)))
+		if got > 0 do return i64(got), nil
+		if got < 0 do return 0, .Unknown
+		_ = trueos_cabi_shell_attached_wait_after_v1(observed, 1000)
+	}
+}
+
+@(init)
+_trueos_stdin_init :: proc "contextless" () {
+	@(static) impl: File_Impl
+	impl.name = "/dev/stdin"
+	impl.file.impl = &impl
+	impl.file.stream = {data = &impl, procedure = _file_stream_proc}
+	stdin = &impl.file
 }
 
 _heap_allocator_proc :: proc(allocator_data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, runtime.Allocator_Error) {

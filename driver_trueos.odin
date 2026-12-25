@@ -2,18 +2,10 @@
 package odinc2
 
 import "base:runtime"
-import "core:mem"
+import "core:mem/virtual"
 import "core:strings"
 import "host"
 import "platform"
-
-// These arenas are eager allocations inside the 512 MiB Blueprint guest heap.
-// The checker needs more than 64 MiB of temporary storage even for the small
-// formatter package; exhausting it makes `make([dynamic] T, ...)` return an
-// empty container and turns the next index into a misleading bounds trap.
-PERMANENT_ARENA_MIB :: #config(TRUEOS_COMPILER_PERMANENT_MIB, 192)
-TEMPORARY_ARENA_MIB :: #config(TRUEOS_COMPILER_TEMPORARY_MIB, 128)
-SCRATCH_ARENA_MIB   :: #config(TRUEOS_COMPILER_SCRATCH_MIB, 16)
 
 driver_write_artifact :: proc(path: string, data: []u8) -> bool {
 	if target, target_err := platform.metadata(path, runtime.heap_allocator()); target_err == .None {
@@ -47,19 +39,28 @@ Input_Identity :: struct {
 input_identities: [dynamic]Input_Identity
 
 driver_begin_compile :: proc() {
-	for entry in input_identities do delete(entry.path, runtime.heap_allocator())
+	heap := runtime.heap_allocator()
+	input_identities.allocator = heap
+	source_state.pkg_paths.allocator = heap
+	source_state.origin_dirs.allocator = heap
+	source_state.sandbox_roots.allocator = heap
+	for entry in input_identities do delete(entry.path, heap)
 	clear(&input_identities)
-	for path in source_state.pkg_paths do delete(path, runtime.heap_allocator())
+	for path in source_state.pkg_paths do delete(path, heap)
 	clear(&source_state.pkg_paths)
-	for path in source_state.origin_dirs do delete(path, runtime.heap_allocator())
+	for path in source_state.origin_dirs do delete(path, heap)
 	clear(&source_state.origin_dirs)
-	for path in source_state.sandbox_roots do delete(path, runtime.heap_allocator())
+	for path in source_state.sandbox_roots do delete(path, heap)
 	clear(&source_state.sandbox_roots)
-	if source_state.entry_locator != "" do delete(source_state.entry_locator, runtime.heap_allocator())
+	if source_state.entry_locator != "" do delete(source_state.entry_locator, heap)
 	source_state.entry_locator = ""
 	source_state.single_file = false
-	if source_state.pkg_by_identity != nil do clear(&source_state.pkg_by_identity)
-	for _, path in source_state.collections do delete(path, runtime.heap_allocator())
+	if source_state.pkg_by_identity == nil {
+		source_state.pkg_by_identity = make(map[Source_FS_Key]host.Package_ID, heap)
+	} else {
+		clear(&source_state.pkg_by_identity)
+	}
+	for _, path in source_state.collections do delete(path, heap)
 	if source_state.collections != nil do clear(&source_state.collections)
 }
 
@@ -140,24 +141,21 @@ the_source := host.Source_Provider {
 	stream_asset_dir = source_stream_asset_dir,
 }
 
-api_reserve :: proc(a: ^host.Api, requested: uint) -> ([]u8, runtime.Allocator_Error) {
-	cap: uint
-	switch {
-	case requested >= uint(64<<30): cap = PERMANENT_ARENA_MIB * 1024 * 1024
-	case requested >= uint(16<<30): cap = TEMPORARY_ARENA_MIB * 1024 * 1024
-	case:                             cap = SCRATCH_ARENA_MIB * 1024 * 1024
-	}
-	cap = min(requested, cap)
-	p := platform.sys_alloc(uintptr(cap), 4096)
-	if p == nil do return nil, .Out_Of_Memory
-	data := ([^]u8)(p)[:cap]
-	mem.zero_slice(data)
-	return data, nil
+api_reserve :: proc(a: ^host.Api, size: uint) -> ([]u8, runtime.Allocator_Error) {
+	return virtual.reserve(size)
 }
 
-api_commit :: proc(a: ^host.Api, ptr: rawptr, size: uint) -> runtime.Allocator_Error { return nil }
-api_decommit :: proc(a: ^host.Api, ptr: rawptr, size: uint) {}
-api_release :: proc(a: ^host.Api, ptr: rawptr, size: uint) { platform.sys_free(ptr) }
+api_commit :: proc(a: ^host.Api, ptr: rawptr, size: uint) -> runtime.Allocator_Error {
+	return virtual.commit(ptr, size)
+}
+
+api_decommit :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
+	virtual.decommit(ptr, size)
+}
+
+api_release :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
+	virtual.release(ptr, size)
+}
 
 api_write :: proc(a: ^host.Api, stream: host.Stream, data: []u8) {
 	platform.write(1 if stream == .Stdout else 2, data)
