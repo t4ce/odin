@@ -188,6 +188,51 @@ _yield :: proc() {}
 _current_thread_id :: proc() -> int { return 0 }
 ''')
 
+if (sdk / 'core/time').is_symlink():
+    (sdk / 'core/time').unlink()
+overlay(SDK / 'core/time', sdk / 'core/time')
+time_other = sdk / 'core/time/time_other.odin'
+if time_other.exists():
+    time_other_text = time_other.read_text()
+    if '#+build !freestanding' not in time_other_text:
+        if '#+private\n' in time_other_text:
+            time_other_text = time_other_text.replace('#+private\n', '#+private\n#+build !freestanding\n', 1)
+        else:
+            time_other_text = '#+build !freestanding\n' + time_other_text
+        time_other.unlink()
+        time_other.write_text(time_other_text)
+(sdk / 'core/time/time_trueos_freestanding.odin').write_text('''#+build freestanding
+package time
+
+foreign _ {
+	trueos_time_unix_nanos :: proc "c" () -> u64 ---
+	trueos_time_monotonic_nanos :: proc "c" () -> u64 ---
+	trueos_cabi_sleep_ms :: proc "c" (ms: u64) ---
+	trueos_cabi_poll_once :: proc "c" () ---
+}
+
+_IS_SUPPORTED :: true
+
+_now :: proc "contextless" () -> Time {
+	return Time{_nsec = i64(trueos_time_unix_nanos())}
+}
+
+_sleep :: proc "contextless" (d: Duration) {
+	if d > 0 {
+		ms := u64(d / Millisecond)
+		if ms > 0 do trueos_cabi_sleep_ms(ms)
+	}
+}
+
+_tick_now :: proc "contextless" () -> Tick {
+	return Tick{_nsec = i64(trueos_time_monotonic_nanos())}
+}
+
+_yield :: proc "contextless" () {
+	trueos_cabi_poll_once()
+}
+''')
+
 if (sdk / 'core/terminal').is_symlink():
     (sdk / 'core/terminal').unlink()
 overlay(SDK / 'core/terminal', sdk / 'core/terminal')
@@ -198,7 +243,10 @@ foreign _ {
 	trueos_cabi_konsole_size :: proc "c" (cols, rows: ^u32) -> i32 ---
 }
 
-_is_terminal :: proc(f: $T) -> bool { return false }
+_is_terminal :: proc(f: $T) -> bool {
+	_, _, ok := _get_terminal_size()
+	return ok
+}
 
 _get_terminal_size :: proc "contextless" () -> (width, height: int, ok: bool) {
 	cols, rows: u32
