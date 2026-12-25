@@ -30,20 +30,11 @@ path_is_separator_spelled :: proc(c: u8) -> bool {
 }
 
 path_to_full_path :: proc(a: Allocator, path: string) -> string {
-	ok: bool
-	result := path_to_fullpath(a, path, &ok)
-	if ok || (len(path) > 0 && path[0] == '/') {return result}
-	delete(result, a)
-	cwd, cwd_ok := host.source_cwd(heap_allocator())
-	if !cwd_ok {return ""}
-	defer delete(cwd, heap_allocator())
-	return strings.concatenate({cwd, "/", path}, a)
+	return strings.clone(path, a)
 }
 
-// Follows symlinks, like os.is_directory.
 path_is_directory :: proc(path: string) -> bool {
-	st, err := host.source_stat(path)
-	return err == .None && st.is_dir
+	return false
 }
 
 path_extension :: proc(str: string) -> string {

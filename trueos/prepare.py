@@ -30,6 +30,7 @@ for name in (
     'compile_options.odin',
     'driver_artifacts.odin',
     'driver_cli.odin',
+    'driver_fs_types.odin',
     'driver_linux.odin',
     'driver_trueos.odin',
     'embedded.odin',

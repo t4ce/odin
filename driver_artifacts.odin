@@ -25,6 +25,7 @@ run :: proc(args: []string) -> int {
 	driver_begin_compile()
 	driver_configure_integration()
 	if !driver_apply_cli_options(&options) do return 1
+	driver_configure_source(options.pkg, options.file)
 	object_path, semantics_path := driver_artifact_paths(args, heap)
 	artifact_object_target = object_path
 	artifact_semantics_target = semantics_path

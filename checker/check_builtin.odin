@@ -1,5 +1,6 @@
 package checker
 
+import "../host"
 import "base:runtime"
 import "core:fmt"
 import "core:hash"
@@ -2849,52 +2850,31 @@ load_file_cache_find_or_add :: proc(
 }
 
 load_file_cache_load :: proc(cache: ^LoadFileCache, tier: LoadFileTier) {
-	path := cache.path
 	mutex_lock(&cache.mutex)
 	defer mutex_unlock(&cache.mutex)
 	if tier > cache.tier {
 		cache.tier = tier
-
-		h := CONFINE_NO_HANDLE
-		is_dir := false
-		r := confine_open(path, CONFINE_ANY, &h, &is_dir)
-		defer confine_close(h)
-		cache.outside = false
-		switch r {
-		case Confine_Ok:
+		bytes, err := host.source_load_asset(
+			host.Origin_ID(cache.origin), cache.relative, permanent_allocator(),
+		)
+		cache.outside = err == .Sandbox_Denied
+		cache.is_dir = err == .Not_Package
+		#partial switch err {
+		case .None:
 			cache.file_error = gbFileError_None
-		case Confine_NotExists:
+		case .Not_Found, .Not_Package:
 			cache.file_error = gbFileError_NotExists
-		case Confine_Permission:
+		case .Permission:
 			cache.file_error = gbFileError_Permission
-		case Confine_Invalid:
+		case:
 			cache.file_error = gbFileError_Invalid
-		case Confine_Outside:
-			cache.file_error = gbFileError_Invalid
-			cache.outside = true
 		}
-		cache.is_dir = is_dir
-
 		if cache.file_error == gbFileError_None {
 			cache.exists = true
-
-			#partial switch tier {
-			case LoadFileTier_Exists:
-			// Nothing to do.
-			case LoadFileTier_Contents:
-				if cache.is_dir {
-					break
-				}
-				file_size := confine_size(h)
-				if file_size > 0 && (size_of(int) >= 8 || file_size < i64(max(i32))) {
-					ptr := permanent_alloc_array(u8, int(file_size) + 1)
-					got: int
-					confine_read(h, ptr, int(file_size), &got)
-					ptr[got] = 0
-					cache.data = string(ptr[:got])
-				}
-			case:
-				panic("Unhandled LoadFileTier")
+			if tier == LoadFileTier_Contents && !cache.is_dir && len(bytes) > 0 {
+				buf := make([]u8, len(bytes) + 1, permanent_allocator())
+				copy(buf, bytes)
+				cache.data = string(buf[:len(bytes)])
 			}
 		}
 	}
@@ -2904,11 +2884,17 @@ load_file_cache_load :: proc(cache: ^LoadFileCache, tier: LoadFileTier) {
 load_file_cache_entry :: proc(
 	info: ^CheckerInfo,
 	path: string,
+	origin: host.Origin_ID,
+	relative: string,
 	tier: LoadFileTier,
 ) -> ^LoadFileCache {
 	key := string_hash_string(path)
 	mutex_lock(&info.load_file_mutex)
 	cache := load_file_cache_find_or_add(info, key)
+	if cache.origin == 0 {
+		cache.origin = u64(origin)
+		cache.relative = strings.clone(relative, permanent_allocator())
+	}
 	mutex_unlock(&info.load_file_mutex)
 
 	load_file_cache_load(cache, tier)
@@ -2929,31 +2915,15 @@ cache_load_file_directive :: proc(
 	bd := &ce.proc_.BasicDirective
 	builtin_name := bd.name.string
 
-	path: string
-	{
-		base_dir := dir_from_path(get_file_path_string(call.file_id))
-		ok := determine_path_from_string(
-			true,
-			call,
-			base_dir,
-			original_string,
-			&path,
-		)
-		if !ok {
-			if err_on_not_found {
-				error(
-					ce.proc_,
-					"Failed to `#%s` file: %s; invalid file or cannot be found",
-					builtin_name,
-					original_string,
-				)
-			}
-			call.state_flags |= StateFlag_DirectiveWasFalse
-			return false
-		}
+	file := thread_safe_get_ast_file_from_id(call.file_id)
+	if file == nil {
+		call.state_flags |= StateFlag_DirectiveWasFalse
+		return false
 	}
+	origin := host.Origin_ID(file.source_origin)
+	path := original_string
 
-	cache := load_file_cache_entry(c.info, path, tier)
+	cache := load_file_cache_entry(c.info, path, origin, original_string, tier)
 	if cache_ != nil {cache_^ = cache}
 
 	mutex_lock(&cache.mutex)
@@ -3422,6 +3392,27 @@ load_directory_prefetch :: proc(info: ^CheckerInfo, list: []FileInfo) {
 	}
 }
 
+@(private = "file")
+Asset_Stream_Collect :: struct {
+	files: [dynamic]^LoadFileCache
+}
+
+@(private = "file")
+asset_stream_sink :: proc(user_data: rawptr, asset: host.Asset_File) -> bool {
+	collect := (^Asset_Stream_Collect)(user_data)
+	cache := permanent_alloc_item(LoadFileCache)
+	cache.exists = true
+	cache.tier = LoadFileTier_Contents
+	cache.path = strings.clone(asset.name, permanent_allocator())
+	if len(asset.bytes) > 0 {
+		buf := make([]u8, len(asset.bytes) + 1, permanent_allocator())
+		copy(buf, asset.bytes)
+		cache.data = string(buf[:len(asset.bytes)])
+	}
+	append(&collect.files, cache)
+	return true
+}
+
 check_load_directory_directive :: proc(
 	c: ^CheckerContext,
 	operand: ^Operand,
@@ -3470,27 +3461,22 @@ check_load_directory_directive :: proc(
 	operand.type = t_load_directory_file_slice
 	operand.mode = Addressing_Value
 
-	path: string
-	base_dir := dir_from_path(get_file_path_string(call.file_id))
-	if !determine_path_from_string(
-		true,
-		call,
-		base_dir,
-		original_string,
-		&path,
-	) {
-		return LoadDirective_Error
-	}
+	file := thread_safe_get_ast_file_from_id(call.file_id)
+	if file == nil do return LoadDirective_Error
+	origin := host.Origin_ID(file.source_origin)
+	key := fmt.tprintf("%d:%s", u64(origin), original_string)
 	// NOTE(bill): the map is only locked to find or add the directory's entry which is loaded under its own mutex
 	cache: ^LoadDirectoryCache
 	mutex_lock(&c.info.load_directory_mutex)
-	cache_ptr := string_map_get(&c.info.load_directory_cache, path)
+	cache_ptr := string_map_get(&c.info.load_directory_cache, key)
 	if cache_ptr != nil {
 		cache = cache_ptr^
 	} else {
 		cache = permanent_alloc_item(LoadDirectoryCache)
-		cache.path = path
-		string_map_set(&c.info.load_directory_cache, path, cache)
+		cache.path = strings.clone(original_string, permanent_allocator())
+		cache.origin = u64(origin)
+		cache.relative = strings.clone(original_string, permanent_allocator())
+		string_map_set(&c.info.load_directory_cache, key, cache)
 	}
 	map_set(&c.info.load_directory_map, call, cache)
 	mutex_unlock(&c.info.load_directory_mutex)
@@ -3500,96 +3486,30 @@ check_load_directory_directive :: proc(
 	result := LoadDirective_Success
 	if !cache.loaded {
 		cache.loaded = true
-		list: [dynamic]FileInfo
-		rd_err := confine_read_directory(path, &list)
-		defer confine_free_directory(&list)
-		if len(list) == 1 {
-			assert(path != list[0].fullpath)
-		}
-		#partial switch rd_err {
-		case ReadDirectory_InvalidPath:
-			error(call, "%s error - invalid path: %s", name, original_string)
-			return LoadDirective_NotFound
-		case ReadDirectory_NotExists:
+		collect := Asset_Stream_Collect{}
+		err := host.source_stream_asset_dir(origin, original_string, permanent_allocator(), asset_stream_sink, &collect)
+		#partial switch err {
+		case .None:
+		case .Sandbox_Denied:
+			error(call, "%s error - path resolves outside the project root and every collection: %s", name, original_string)
+			return LoadDirective_Error
+		case .Not_Found, .Not_Package:
 			error(call, "%s error - path does not exist: %s", name, original_string)
 			return LoadDirective_NotFound
-		case ReadDirectory_Permission:
-			error(
-				call,
-				"%s error - unknown error whilst reading path, %s",
-				name,
-				original_string,
-			)
+		case .Permission:
+			error(call, "%s error - unknown error whilst reading path, %s", name, original_string)
 			return LoadDirective_Error
-		case ReadDirectory_NotDir:
-			error(
-				call,
-				"%s error - expected a directory, got a file: %s",
-				name,
-				original_string,
-			)
-			return LoadDirective_Error
-		case ReadDirectory_Empty:
-			error(call, "%s error - empty directory: %s", name, original_string)
-			return LoadDirective_NotFound
-		case ReadDirectory_Unknown:
-			error(
-				call,
-				"%s error - unknown error whilst reading path %s",
-				name,
-				original_string,
-			)
-			return LoadDirective_Error
-		case ReadDirectory_Outside:
-			error(
-				call,
-				"%s error - path resolves outside the project root and every collection: %s",
-				name,
-				original_string,
-			)
+		case:
+			error(call, "%s error - invalid path: %s", name, original_string)
 			return LoadDirective_Error
 		}
-		load_directory_prefetch(c.info, list[:])
-		files_to_reserve := len(list) + 1 // always reserve 1
-		cache.files = make(
-			[dynamic]^LoadFileCache,
-			0,
-			files_to_reserve,
-			heap_allocator(),
-		)
-		for fi in list {
-			file_cache: ^LoadFileCache
-			if fi.is_dir {
-				continue
-			}
-			if cache_load_file_directive(
-				c,
-				call,
-				fi.fullpath,
-				err_on_not_found,
-				&file_cache,
-				LoadFileTier_Contents,
-			) {
-				append(&cache.files, file_cache)
-			} else {
-				result = LoadDirective_Error
-			}
+		cache.files = collect.files
+		if len(cache.files) == 0 {
+			warning(call, "%s - directory holds only subdirectories, which are not loaded, so the result is empty: %s", name, original_string)
 		}
-		if result == LoadDirective_Success && len(cache.files) == 0 {
-			warning(
-				call,
-				"%s - directory holds only subdirectories, which are not loaded, so the result is empty: %s",
-				name,
-				original_string,
-			)
-		}
-		gb_sort(
-			raw_data(cache.files),
-			len(cache.files),
-			size_of(^LoadFileCache),
-			file_cache_sort_cmp,
-		)
+		gb_sort(raw_data(cache.files), len(cache.files), size_of(^LoadFileCache), file_cache_sort_cmp)
 	}
+
 	return result
 }
 

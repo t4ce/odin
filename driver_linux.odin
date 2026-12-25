@@ -30,9 +30,19 @@ driver_write_artifact :: proc(path: string, data: []u8) -> bool {
 	return api_write_file(nil, path, data) == .None
 }
 
+driver_path_exists :: proc(path: string) -> bool {
+	_, err := api_stat(nil, path)
+	return err == .None
+}
+
+driver_is_directory :: proc(path: string) -> bool {
+	st, err := api_stat(nil, path)
+	return err == .None && st.is_dir
+}
+
 @(private = "file")
 Input_Identity :: struct {
-	identity: host.File_Identity,
+	identity: Driver_File_Identity,
 	path: string,
 }
 
@@ -42,10 +52,22 @@ input_identities: [dynamic]Input_Identity
 driver_begin_compile :: proc() {
 	for entry in input_identities do delete(entry.path, runtime.heap_allocator())
 	clear(&input_identities)
+	for path in source_state.pkg_paths do delete(path, runtime.heap_allocator())
+	clear(&source_state.pkg_paths)
+	for path in source_state.origin_dirs do delete(path, runtime.heap_allocator())
+	clear(&source_state.origin_dirs)
+	for path in source_state.sandbox_roots do delete(path, runtime.heap_allocator())
+	clear(&source_state.sandbox_roots)
+	if source_state.entry_locator != "" do delete(source_state.entry_locator, runtime.heap_allocator())
+	source_state.entry_locator = ""
+	source_state.single_file = false
+	if source_state.pkg_by_identity != nil do clear(&source_state.pkg_by_identity)
+	for _, path in source_state.collections do delete(path, runtime.heap_allocator())
+	if source_state.collections != nil do clear(&source_state.collections)
 }
 
 @(private = "file")
-remember_input_identity :: proc(path: string, identity: host.File_Identity) {
+remember_input_identity :: proc(path: string, identity: Driver_File_Identity) {
 	for entry in input_identities do if entry.identity == identity do return
 	append(&input_identities, Input_Identity{identity, strings.clone(path, runtime.heap_allocator())})
 }
@@ -72,16 +94,8 @@ driver_configure_integration :: proc() {
 	if root == "" {
 		root = strings.clone(ODIN_ROOT, heap)
 	}
-	collections := make([dynamic]host.Library_Collection, 0, 4, heap)
-	for name in ([?]string{"base", "core", "vendor", "shared"}) {
-		path := strings.concatenate({root, "/", name}, heap)
-		_, stat_err := api_stat(nil, path)
-		if stat_err == .None {
-			append(&collections, host.Library_Collection{name, path})
-		}
-	}
+	source_state_set_root(root)
 	host.integration = {
-		odin_root = root,
 		error_pos_style = style,
 		android_ndk = ndk,
 		android_ndk_toolchain = toolchain,
@@ -91,7 +105,6 @@ driver_configure_integration :: proc() {
 		profile_backend = profile_backend,
 		trace_backend = trace_backend,
 		profile_backend_inline = profile_inline,
-		library_collections = collections,
 	}
 }
 
@@ -111,12 +124,11 @@ the_api := host.Api {
 }
 
 the_source := host.Source_Provider {
-	user_data = nil,
-	cwd       = api_cwd,
-	realpath  = api_realpath,
-	stat      = api_stat,
-	read_file = api_read_file,
-	dir_read  = api_dir_read,
+	user_data = &source_state,
+	resolve_package = source_resolve_package,
+	stream_package = source_stream_package,
+	load_asset = source_load_asset,
+	stream_asset_dir = source_stream_asset_dir,
 }
 
 api_reserve :: proc(a: ^host.Api, size: uint) -> ([]u8, runtime.Allocator_Error) {
@@ -222,7 +234,7 @@ api_realpath :: proc(
 }
 
 @(private = "file")
-errno_to_file_error :: proc(e: linux.Errno) -> host.File_Error {
+errno_to_file_error :: proc(e: linux.Errno) -> Driver_File_Error {
 	#partial switch e {
 	case .NONE:
 		return .None
@@ -244,7 +256,7 @@ path_cstring :: proc(path: string) -> (cstring, bool) {
 	return strings.clone_to_cstring(path, runtime.heap_allocator()), true
 }
 
-api_stat :: proc(_: rawptr, path: string) -> (host.Stat, host.File_Error) {
+api_stat :: proc(_: rawptr, path: string) -> (Driver_Stat, Driver_File_Error) {
 	c, c_ok := path_cstring(path)
 	if !c_ok do return {}, .Invalid
 	defer delete(c, runtime.heap_allocator())
@@ -264,7 +276,7 @@ api_read_file :: proc(
 	_: rawptr,
 	path: string,
 	allocator: runtime.Allocator,
-) -> ([]u8, host.File_Error) {
+) -> ([]u8, Driver_File_Error) {
 	c, c_ok := path_cstring(path)
 	if !c_ok do return nil, .Invalid
 	defer delete(c, runtime.heap_allocator())
@@ -307,8 +319,8 @@ api_dir_read :: proc(
 	path: string,
 	allocator: runtime.Allocator,
 ) -> (
-	[]host.Dir_Entry,
-	host.File_Error,
+	[]Driver_Dir_Entry,
+	Driver_File_Error,
 ) {
 	c, c_ok := path_cstring(path)
 	if !c_ok do return nil, .Invalid
@@ -325,7 +337,7 @@ api_dir_read :: proc(
 	defer posix.closedir(dir)
 	dfd := linux.Fd(posix.dirfd(dir))
 
-	entries := make([dynamic]host.Dir_Entry, 0, 64, allocator)
+	entries := make([dynamic]Driver_Dir_Entry, 0, 64, allocator)
 	for {
 		entry := posix.readdir(dir)
 		if entry == nil {
@@ -351,7 +363,7 @@ api_dir_read :: proc(
 		}
 		append(
 			&entries,
-			host.Dir_Entry {
+			Driver_Dir_Entry {
 				name = strings.clone(name, allocator),
 				size = i64(st.size),
 				is_dir = linux.S_ISDIR(st.mode),
@@ -361,7 +373,7 @@ api_dir_read :: proc(
 	return entries[:], .None
 }
 
-api_write_file :: proc(a: ^host.Api, path: string, data: []u8) -> host.File_Error {
+api_write_file :: proc(a: ^host.Api, path: string, data: []u8) -> Driver_File_Error {
 	heap := runtime.heap_allocator()
 	dir := path[:strings.last_index_byte(path, '/') + 1]
 	if dir == "" do dir = "."
@@ -384,7 +396,7 @@ api_write_file :: proc(a: ^host.Api, path: string, data: []u8) -> host.File_Erro
 }
 
 @(private = "file")
-os_error_to_file_error :: proc(err: os.Error) -> host.File_Error {
+os_error_to_file_error :: proc(err: os.Error) -> Driver_File_Error {
 	if errno, ok := os.is_platform_error(err); ok {
 		return errno_to_file_error(linux.Errno(errno))
 	}
@@ -398,4 +410,231 @@ os_error_to_file_error :: proc(err: os.Error) -> host.File_Error {
 		}
 	}
 	return .Unknown
+}
+
+Source_FS_Key :: struct {
+	dev, ino: u64,
+}
+
+Driver_Source_State :: struct {
+	collections:      map[string]string,
+	sandbox_roots:    [dynamic]string,
+	entry_locator:    string,
+	single_file:      bool,
+	pkg_by_identity:  map[Source_FS_Key]host.Package_ID,
+	pkg_paths:        [dynamic]string,
+	origin_dirs:      [dynamic]string,
+}
+
+source_state: Driver_Source_State
+
+@(private = "file")
+source_path_clean :: proc(path: string) -> string {
+	path := path
+	parts: [dynamic]string
+	explicit_root := strings.has_prefix(path, "/")
+	for part in strings.split_iterator(&path, "/") {
+		if part == "" || part == "." do continue
+		if part == ".." {
+			if len(parts) > 0 do pop(&parts)
+			continue
+		}
+		append(&parts, part)
+	}
+	result := strings.join(parts[:], "/", runtime.heap_allocator())
+	if explicit_root do result = strings.concatenate({"/", result}, runtime.heap_allocator())
+	return result
+}
+
+@(private = "file")
+source_path_dir :: proc(path: string) -> string {
+	i := strings.last_index_byte(path, '/')
+	if i < 0 do return "."
+	if i == 0 do return "/"
+	return path[:i]
+}
+
+@(private = "file")
+source_path_under :: proc(path, root: string) -> bool {
+	root := strings.trim_right(root, "/")
+	if path == root do return true
+	if !strings.has_prefix(path, root) do return false
+	return len(path) == len(root) || path[len(root)] == '/'
+}
+
+@(private = "file")
+source_allowed :: proc(path: string) -> bool {
+	if len(source_state.sandbox_roots) == 0 do return true
+	for root in source_state.sandbox_roots {
+		if source_path_under(path, root) do return true
+	}
+	return false
+}
+
+@(private = "file")
+source_canonical :: proc(path: string, allocator: runtime.Allocator) -> (string, host.Source_Error) {
+	resolved, ok := api_realpath(nil, path, allocator)
+	if !ok do return "", .Not_Found
+	if !source_allowed(resolved) {
+		delete(resolved, allocator)
+		return "", .Sandbox_Denied
+	}
+	return resolved, .None
+}
+
+@(private = "file")
+source_error_from_file :: proc(err: Driver_File_Error) -> host.Source_Error {
+	#partial switch err {
+	case .None: return .None
+	case .Not_Exists, .Not_Dir: return .Not_Found
+	case .Permission: return .Permission
+	case .Invalid: return .Invalid
+	}
+	return .Unknown
+}
+
+source_state_set_root :: proc(root: string) {
+	heap := runtime.heap_allocator()
+	if source_state.collections == nil do source_state.collections = make(map[string]string, heap)
+	for name in ([?]string{"base", "core", "vendor", "shared"}) {
+		path := strings.concatenate({root, "/", name}, heap)
+		if _, err := api_stat(nil, path); err == .None {
+			source_state.collections[name] = path
+		} else {
+			delete(path, heap)
+		}
+	}
+}
+
+driver_configure_source :: proc(entry_locator: string, single_file: bool) {
+	source_state.entry_locator = strings.clone(entry_locator, runtime.heap_allocator())
+	source_state.single_file = single_file
+}
+
+@(private = "file")
+source_resolve_candidate :: proc(importer: host.Package_ID, spec: string) -> string {
+	heap := runtime.heap_allocator()
+	if importer == 0 do return strings.clone(source_state.entry_locator, heap)
+	if colon := strings.index_byte(spec, ':'); colon > 0 {
+		name := spec[:colon]
+		rest := spec[colon+1:]
+		if name == "core" && (strings.has_prefix(rest, "runtime") || strings.has_prefix(rest, "intrinsics") || strings.has_prefix(rest, "builtin")) {
+			name = "base"
+		}
+		if base, ok := source_state.collections[name]; ok {
+			return strings.concatenate({base, "/", rest}, heap)
+		}
+		return ""
+	}
+	base := source_state.pkg_paths[int(importer)-1]
+	return strings.concatenate({base, "/", spec}, heap)
+}
+
+source_resolve_package :: proc(user_data: rawptr, importer: host.Package_ID, spec: string, allocator: runtime.Allocator) -> (host.Package_ID, string, host.Source_Error) {
+	tmp := source_resolve_candidate(importer, spec)
+	if tmp == "" do return 0, "", .Not_Found
+	defer delete(tmp, runtime.heap_allocator())
+	canonical, err := source_canonical(tmp, runtime.heap_allocator())
+	if err != .None do return 0, "", err
+	defer delete(canonical, runtime.heap_allocator())
+	st, stat_err := api_stat(nil, canonical)
+	if stat_err != .None do return 0, "", source_error_from_file(stat_err)
+	is_file := importer == 0 && source_state.single_file
+	if !st.is_dir && !is_file do return 0, "", .Not_Package
+	key := Source_FS_Key{u64(st.identity.domain), u64(st.identity.record)}
+	if id, ok := source_state.pkg_by_identity[key]; ok {
+		return id, strings.clone(canonical, allocator), .None
+	}
+	id := host.Package_ID(len(source_state.pkg_paths) + 1)
+	source_state.pkg_by_identity[key] = id
+	append(&source_state.pkg_paths, strings.clone(canonical, runtime.heap_allocator()))
+	return id, strings.clone(canonical, allocator), .None
+}
+
+@(private = "file")
+source_emit_file :: proc(path, name: string, allocator: runtime.Allocator, sink: host.Package_File_Sink, sink_data: rawptr) -> host.Source_Error {
+	bytes, err := api_read_file(nil, path, allocator)
+	if err != .None do return source_error_from_file(err)
+	origin := host.Origin_ID(len(source_state.origin_dirs) + 1)
+	append(&source_state.origin_dirs, strings.clone(source_path_dir(path), runtime.heap_allocator()))
+	file := host.Source_File{
+		origin = origin,
+		name = name,
+		display_name = strings.clone(path, allocator),
+		bytes = bytes,
+	}
+	if !sink(sink_data, file) do return .Invalid
+	return .None
+}
+
+source_stream_package :: proc(user_data: rawptr, pkg: host.Package_ID, allocator: runtime.Allocator, sink: host.Package_File_Sink, sink_data: rawptr) -> host.Source_Error {
+	i := int(pkg) - 1
+	if i < 0 || i >= len(source_state.pkg_paths) do return .Not_Found
+	path := source_state.pkg_paths[i]
+	st, err := api_stat(nil, path)
+	if err != .None do return source_error_from_file(err)
+	if !st.is_dir {
+		name := path_last_basename(path)
+		if !strings.has_suffix(name, ".odin") do return .Not_Package
+		return source_emit_file(path, name, allocator, sink, sink_data)
+	}
+	entries, dir_err := api_dir_read(nil, path, runtime.heap_allocator())
+	if dir_err != .None do return source_error_from_file(dir_err)
+	defer delete(entries, runtime.heap_allocator())
+	for entry in entries {
+		if entry.is_dir || !strings.has_suffix(entry.name, ".odin") do continue
+		file_path := strings.concatenate({path, "/", entry.name}, runtime.heap_allocator())
+		err := source_emit_file(file_path, entry.name, allocator, sink, sink_data)
+		delete(file_path, runtime.heap_allocator())
+		if err != .None do return err
+	}
+	return .None
+}
+
+@(private = "file")
+source_asset_path :: proc(origin: host.Origin_ID, relative_name: string, canonical: bool) -> (string, host.Source_Error) {
+	i := int(origin) - 1
+	if i < 0 || i >= len(source_state.origin_dirs) do return "", .Not_Found
+	path := strings.concatenate({source_state.origin_dirs[i], "/", relative_name}, runtime.heap_allocator())
+	if !canonical do return path, .None
+	result, err := source_canonical(path, runtime.heap_allocator())
+	delete(path, runtime.heap_allocator())
+	return result, err
+}
+
+source_load_asset :: proc(user_data: rawptr, origin: host.Origin_ID, relative_name: string, allocator: runtime.Allocator) -> ([]u8, host.Source_Error) {
+	path, err := source_asset_path(origin, relative_name, true)
+	if err != .None do return nil, err
+	defer delete(path, runtime.heap_allocator())
+	st, stat_err := api_stat(nil, path)
+	if stat_err != .None do return nil, source_error_from_file(stat_err)
+	if st.is_dir do return nil, .Not_Package
+	bytes, read_err := api_read_file(nil, path, allocator)
+	if read_err != .None do return nil, source_error_from_file(read_err)
+	return bytes, .None
+}
+
+source_stream_asset_dir :: proc(user_data: rawptr, origin: host.Origin_ID, relative_name: string, allocator: runtime.Allocator, sink: host.Asset_File_Sink, sink_data: rawptr) -> host.Source_Error {
+	path, err := source_asset_path(origin, relative_name, true)
+	if err != .None do return err
+	defer delete(path, runtime.heap_allocator())
+	entries, dir_err := api_dir_read(nil, path, runtime.heap_allocator())
+	if dir_err != .None do return source_error_from_file(dir_err)
+	defer delete(entries, runtime.heap_allocator())
+	for entry in entries {
+		if entry.is_dir do continue
+		file_path := strings.concatenate({path, "/", entry.name}, runtime.heap_allocator())
+		bytes, read_err := api_read_file(nil, file_path, allocator)
+		delete(file_path, runtime.heap_allocator())
+		if read_err != .None do return source_error_from_file(read_err)
+		if !sink(sink_data, host.Asset_File{name = entry.name, bytes = bytes}) do return .Invalid
+	}
+	return .None
+}
+
+@(private = "file")
+path_last_basename :: proc(path: string) -> string {
+	trimmed := strings.trim_right(path, "/")
+	if i := strings.last_index_byte(trimmed, '/'); i >= 0 do return trimmed[i+1:]
+	return trimmed
 }

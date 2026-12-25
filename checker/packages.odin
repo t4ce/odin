@@ -1,6 +1,7 @@
 package checker
 
 import odin_parser "../parser"
+import "../host"
 import "core:fmt"
 import "core:math/bits"
 import "core:mem"
@@ -17,6 +18,8 @@ global_tagged_analysis_flags: u64
 
 @(private = "file")
 identity_parser: ^Parser
+
+global_entry_source_id: host.Package_ID
 
 @(private = "file")
 illegal_import_runes := [?]rune {
@@ -2063,15 +2066,15 @@ is_ast_generic :: proc(expr: ^Ast) -> bool {
 	return is_generic
 }
 
-init_ast_file :: proc(f: ^AstFile, fullpath: string) -> ParseFileError {
+init_ast_file :: proc(f: ^AstFile, fi: FileInfo) -> ParseFileError {
 	assert(f != nil)
-	f.fullpath = fullpath
-	f.filename = path_last_element_spelled(f.fullpath)
-	// NOTE(bill): It's file, therefore unlike `directory_from_path`, this needs no file system query
-	f.directory = f.fullpath[:max(len(f.fullpath) - len(f.filename) - 1, 0)]
+	f.fullpath = fi.fullpath
+	f.filename = fi.name
+	f.directory = dir_from_path(fi.fullpath)
+	f.source_origin = fi.origin
 	set_file_path_string(f.id, f.fullpath)
 	thread_safe_set_ast_file_from_id(f.id, f)
-	if !strings.has_suffix(f.fullpath, ".odin") {
+	if !strings.has_suffix(fi.name, ".odin") {
 		return ParseFile_WrongExtension
 	}
 
@@ -2079,32 +2082,14 @@ init_ast_file :: proc(f: ^AstFile, fullpath: string) -> ParseFileError {
 		curr_file_id = f.id,
 		fullpath     = f.fullpath,
 	}
-	source, err := parser_read_source(
-		f.fullpath,
-		ast_allocator(f),
-		i64(max(i32)),
-	)
-	#partial switch err {
-	case LoadedFile_None, LoadedFile_Empty:
-	case LoadedFile_NotExists:
-		return ParseFile_NotFound
-	case LoadedFile_Permission:
-		return ParseFile_Permission
-	case LoadedFile_FileTooLarge:
-		return ParseFile_FileTooLarge
-	case LoadedFile_Outside:
-		return ParseFile_Outside
-	case:
-		return ParseFile_InvalidFile
-	}
-
+	source := fi.bytes
 	a := ast_allocator(f)
 	f.lookahead = make([dynamic]Token, 0, 4, a)
 	f.token_edits.allocator = a
 	f.comments.allocator = a
 	f.imports.allocator = a
 
-	if err == LoadedFile_Empty {
+	if len(source) == 0 {
 		token := Token {
 			kind = Token_EOF,
 			pos = {file_id = f.id, line = 1, column = 1},
@@ -2127,6 +2112,7 @@ init_ast_file :: proc(f: ^AstFile, fullpath: string) -> ParseFileError {
 	f.curr_proc = nil
 	return ParseFile_None
 }
+
 destroy_ast_file :: proc(f: ^AstFile) {
 	assert(f != nil)
 	delete(f.lookahead)
@@ -2135,20 +2121,20 @@ destroy_ast_file :: proc(f: ^AstFile) {
 	delete(f.imports)
 }
 package_identity_key :: proc(a: mem.Allocator, path: string) -> string {
-	h := CONFINE_NO_HANDLE
-	is_dir: bool
-	if confine_open(path, CONFINE_ANY, &h, &is_dir) == Confine_Ok {
-		defer confine_close(h)
-		if dev, ino, ok := confine_identity(h); ok {
-			id := [3]u64{dev, ino, 0}
-			b := make([]u8, 1 + size_of(id), a)
-			b[0] = 'i'
-			copy(b[1:], mem.any_to_bytes(id))
-			return string(b)
-		}
-	}
 	return strings.concatenate({"s", path}, a)
 }
+
+find_package_by_source_id_identity :: proc(id: host.Package_ID) -> ^AstPackage {
+	if identity_parser == nil do return nil
+	key := package_source_key(heap_allocator(), id)
+	defer delete(key, heap_allocator())
+	mutex_lock(&identity_parser.imported_files_mutex)
+	defer mutex_unlock(&identity_parser.imported_files_mutex)
+	found := string_map_get(&identity_parser.imported_files, key)
+	if found == nil do return nil
+	return found^
+}
+
 find_package_by_identity :: proc(path: string) -> ^AstPackage {
 	if identity_parser == nil {
 		return nil
@@ -2285,33 +2271,59 @@ parser_add_foreign_file_to_process :: proc(
 	)
 }
 // NOTE(bill): Returns true if it's added
-try_add_import_path :: proc(
+package_source_key :: proc(a: mem.Allocator, id: host.Package_ID) -> string {
+	v := u64(id)
+	b := make([]u8, 1 + size_of(v), a)
+	b[0] = 'p'
+	copy(b[1:], mem.any_to_bytes(v))
+	return string(b)
+}
+
+@(private = "file")
+Package_Stream_Collect :: struct {
+	p:     ^Parser,
+	files: [dynamic]FileInfo
+}
+
+@(private = "file")
+package_stream_sink :: proc(user_data: rawptr, file: host.Source_File) -> bool {
+	c := (^Package_Stream_Collect)(user_data)
+	if !strings.has_suffix(file.name, ".odin") || is_excluded_target_filename(file.name) {
+		return true
+	}
+	append(&c.files, FileInfo {
+		name = strings.clone(file.name, permanent_allocator()),
+		fullpath = strings.clone(file.display_name, permanent_allocator()),
+		size = i64(len(file.bytes)),
+		origin = u64(file.origin),
+		bytes = file.bytes,
+	})
+	return true
+}
+
+try_add_import_package :: proc(
 	p: ^Parser,
-	path, rel_path: string,
+	id: host.Package_ID,
+	display_dir, rel_path: string,
 	pos: TokenPos,
 	kind: PackageKind = Package_Normal,
 	package_path: ^string = nil,
 ) -> ^AstPackage {
-	FILE_EXT :: ".odin"
-
-	path := strings.clone(path, permanent_allocator())
-	if package_path != nil {
-		package_path^ = path
-	}
-
-	key := package_identity_key(permanent_allocator(), path)
+	display := strings.clone(display_dir, permanent_allocator())
+	if package_path != nil do package_path^ = display
+	key := package_source_key(permanent_allocator(), id)
 	pkg: ^AstPackage
 	{
 		mutex_lock(&p.imported_files_mutex)
 		defer mutex_unlock(&p.imported_files_mutex)
 		if found := string_map_get(&p.imported_files, key); found != nil {
-			if package_path != nil {
-				package_path^ = found^.fullpath
-			}
+			delete(key, permanent_allocator())
+			if package_path != nil do package_path^ = found^.fullpath
 			return nil
 		}
 		pkg = permanent_alloc_item(AstPackage)
-		pkg.fullpath = path
+		pkg.fullpath = display
+		pkg.source_id = u64(id)
 		string_map_set(&p.imported_files, key, pkg)
 	}
 
@@ -2320,131 +2332,41 @@ try_add_import_path :: proc(
 	pkg.foreign_files.allocator = permanent_allocator()
 	sync.atomic_store(&pkg.files_to_parse, 1)
 
-	// NOTE(bill): Single file initial package
-	if kind == Package_Init {
-		h := CONFINE_NO_HANDLE
-		is_dir: bool
-		confine_open(path, CONFINE_ANY, &h, &is_dir)
-		if !is_dir && strings.has_suffix(path, FILE_EXT) {
-			fi := FileInfo {
-				name     = path_last_element_spelled(path),
-				fullpath = path,
-			}
-			if h != CONFINE_NO_HANDLE {
-				fi.size = confine_size(h)
-			}
-			confine_close(h)
-
-			reserve(&pkg.files, 1)
-			pkg.is_single_file = true
-			parser_add_package(p, pkg)
-			parser_add_file_to_process(p, pkg, fi, pos)
-			parser_package_file_done(p, pkg)
-			return pkg
-		}
-		confine_close(h)
-	}
-
-	list: [dynamic]FileInfo
-	rd_err := confine_read_directory(path, &list)
-	defer confine_free_directory(&list)
-
-	if len(list) == 1 {
-		assert(path != list[0].fullpath)
-	}
-
-	switch rd_err {
-	case ReadDirectory_None:
-	case ReadDirectory_InvalidPath:
-		syntax_error(pos, "Invalid path: %s", rel_path)
-		return nil
-	case ReadDirectory_NotExists:
+	collect := Package_Stream_Collect{p = p}
+	switch host.source_stream_package(id, permanent_allocator(), package_stream_sink, &collect) {
+	case .None:
+	case .Not_Found, .Not_Package:
 		syntax_error(pos, "Path does not exist: %s", rel_path)
 		return nil
-	case ReadDirectory_Permission, ReadDirectory_Unknown:
+	case .Permission:
 		syntax_error(pos, "Unknown error whilst reading path %s", rel_path)
 		return nil
-	case ReadDirectory_NotDir:
-		syntax_error(
-			pos,
-			"Expected a directory for a package, got a file: %s",
-			rel_path,
-		)
+	case .Sandbox_Denied:
+		syntax_error(pos, "Path resolves outside the project root and every collection: %s", rel_path)
 		return nil
-	case ReadDirectory_Empty:
-		syntax_error(pos, "Empty directory: %s", rel_path)
+	case .Invalid:
+		syntax_error(pos, "Invalid path: %s", rel_path)
 		return nil
-	case ReadDirectory_Outside:
-		syntax_error(
-			pos,
-			"Path resolves outside the project root and every collection: %s",
-			rel_path,
-		)
-		return nil
-	case ReadDirectory_COUNT:
-		unreachable()
-	}
-
-	if strings.has_suffix(path, FILE_EXT) {
-		error(
-			pos,
-			"'import' declarations cannot import directories with a .odin extension/suffix",
-		)
+	case .Unknown:
+		syntax_error(pos, "Unknown error whilst reading path %s", rel_path)
 		return nil
 	}
-
-	files_with_ext := 0
-	files_to_reserve := 1 // always reserve 1
-	for fi in list {
-		name := fi.name
-		ext := path_extension(name)
-		if ext == FILE_EXT && !fi.is_dir {
-			files_with_ext += 1
-		}
-		if ext == FILE_EXT && !is_excluded_target_filename(name) {
-			files_to_reserve += 1
-		}
-	}
-	if files_with_ext == 0 || files_to_reserve == 1 {
-		begin_error_block()
-		defer end_error_block()
-		if files_with_ext != 0 {
-			syntax_error(
-				pos,
-				"Directory contains no .odin files for the specified platform: %s",
-				rel_path,
-			)
-		} else {
-			syntax_error(
-				pos,
-				"Empty directory that contains no .odin files: %s",
-				rel_path,
-			)
-		}
+	if len(collect.files) == 0 {
+		syntax_error(pos, "Directory contains no .odin files for the specified platform: %s", rel_path)
 		return nil
 	}
-
-	reserve(&pkg.files, files_to_reserve)
-	for fi in list {
-		name := fi.name
-		ext := path_extension(name)
-		if ext == FILE_EXT && !fi.is_dir {
-			if is_excluded_target_filename(name) {
-				continue
-			}
-			parser_add_file_to_process(p, pkg, fi, pos)
-		} else if ext == ".S" || ext == ".s" {
-			if is_excluded_target_filename(name) {
-				continue
-			}
-			parser_add_foreign_file_to_process(p, pkg, AstForeignFile_S, fi, pos)
-		}
+	if kind == Package_Init && len(collect.files) == 1 {
+		pkg.is_single_file = true
 	}
-
+	reserve(&pkg.files, len(collect.files) + 1)
+	for fi in collect.files {
+		parser_add_file_to_process(p, pkg, fi, pos)
+	}
 	parser_add_package(p, pkg)
 	parser_package_file_done(p, pkg)
 	return pkg
 }
+
 is_import_path_valid :: proc(path: string) -> bool {
 	if len(path) == 0 {
 		return false
@@ -2803,7 +2725,6 @@ parse_setup_import_decl :: proc(
 	node := decl^
 	assert(node.kind == Ast_ImportDecl)
 	id := &node.ImportDecl
-
 	original_string := string_value_from_token(f, id.relpath)
 	if is_import_path_absolute(original_string) {
 		syntax_error_ast(node, "Invalid import path: '%s'", original_string)
@@ -2811,35 +2732,42 @@ parse_setup_import_decl :: proc(
 		return
 	}
 
-	import_path: string
-	ok := determine_path_from_string(
-		false,
-		node,
-		base_dir,
-		original_string,
-		&import_path,
+	base_name := original_string
+	if colon := strings.index_byte(base_name, ':'); colon >= 0 {
+		base_name = base_name[colon + 1:]
+	}
+	if is_package_name_reserved(base_name) {
+		id.fullpath = strings.clone(base_name, permanent_allocator())
+		id.spelled_path = id.fullpath
+		return
+	}
+
+	id_value, display, err := host.source_resolve_package(
+		host.Package_ID(f.pkg.source_id), original_string, permanent_allocator(),
 	)
-	if !ok {
+	if err != .None {
+		#partial switch err {
+		case .Sandbox_Denied:
+			syntax_error_ast(node, "Path '%s' is outside every -sandbox-root", original_string)
+		case .Permission:
+			syntax_error_ast(node, "Import path '%s' is not readable", original_string)
+		case:
+			syntax_error_ast(node, "Invalid import path: '%s'", original_string)
+		}
 		decl^ = ast_bad_decl(f, id.relpath, id.relpath)
 		return
 	}
 
-	id.fullpath = import_path
-	id.spelled_path = import_path
-	if is_package_name_reserved(import_path) {
-		return
-	}
+	id.fullpath = display
+	id.spelled_path = display
 	package_path: string
-	try_add_import_path(
-		p,
-		import_path,
-		original_string,
-		ast_token(node).pos,
-		Package_Normal,
-		&package_path,
+	try_add_import_package(
+		p, id_value, display, original_string, ast_token(node).pos,
+		Package_Normal, &package_path,
 	)
 	id.fullpath = package_path
 }
+
 parse_setup_file_when_stmt :: proc(
 	p: ^Parser,
 	f: ^AstFile,
@@ -3747,7 +3675,7 @@ process_imported_file :: proc(
 	file := permanent_alloc_item(AstFile)
 	file.pkg = pkg
 	file.id = i32(imported_file.index + 1)
-	err := init_ast_file(file, fi.fullpath)
+	err := init_ast_file(file, fi)
 
 	if err != ParseFile_None {
 		if err == ParseFile_EmptyFile {
@@ -3845,92 +3773,77 @@ process_imported_file :: proc(
 	return ParseFile_None
 }
 parse_packages :: proc(p: ^Parser, init_filename: string) -> ParseFileError {
-	init_fullpath := path_spelled_existing(
-		permanent_allocator(),
-		init_filename,
-		nil,
-	)
-	if !path_is_directory(init_fullpath) &&
-	   !strings.has_suffix(init_fullpath, ".odin") {
-		error(
-			TokenPos{},
-			"Expected either a directory or a .odin file, got '%s'\n",
-			init_filename,
-		)
-		return ParseFile_WrongExtension
-	}
-
-	p.init_fullpath = init_fullpath
-	if !path_init_sandbox(init_fullpath) {
+	entry_id, entry_display, entry_err := host.source_resolve_package(0, init_filename, permanent_allocator())
+	global_entry_source_id = entry_id
+	if entry_err != .None {
+		#partial switch entry_err {
+		case .Sandbox_Denied:
+			error(TokenPos{}, "The main package %s is outside every -sandbox-root\n", init_filename)
+		case .Permission:
+			error(TokenPos{}, "The main package %s is not readable\n", init_filename)
+		case:
+			error(TokenPos{}, "The file '%s' was not found.\n", init_filename)
+		}
 		return ParseFile_GeneralError
 	}
+	p.init_fullpath = entry_display
 
-	extra_fullpaths: StringSet
-	string_set_init(&extra_fullpaths)
-	defer string_set_destroy(&extra_fullpaths)
+	extra_ids: [dynamic]host.Package_ID
+	defer delete(extra_ids)
 
-	{ 	// Add these packages serially and then process them parallel
+	{
 		init_pos: TokenPos
-		{
-			ok: bool
-			s := get_fullpath_base_collection(permanent_allocator(), "runtime", &ok)
-			if !ok {
-				compiler_error(
-					"Unable to find The 'base:runtime' package. Is the ODIN_ROOT set up correctly?",
-				)
-			}
-			try_add_import_path(p, s, s, init_pos, Package_Runtime)
+		runtime_id, runtime_display, runtime_err := host.source_resolve_package(
+			entry_id, "base:runtime", permanent_allocator(),
+		)
+		if runtime_err != .None {
+			compiler_error("Unable to resolve the 'base:runtime' package")
 		}
-
-		try_add_import_path(
-			p,
-			init_fullpath,
-			init_fullpath,
-			init_pos,
-			Package_Init,
+		try_add_import_package(
+			p, runtime_id, runtime_display, "base:runtime", init_pos, Package_Runtime,
+		)
+		try_add_import_package(
+			p, entry_id, entry_display, init_filename, init_pos, Package_Init,
 		)
 
 		if build_context.command_kind == Command_test {
-			ok: bool
-			s := get_fullpath_core_collection(permanent_allocator(), "testing", &ok)
-			if !ok {
-				compiler_error(
-					"Unable to find The 'core:testing' package. Is the ODIN_ROOT set up correctly?",
-				)
+			test_id, test_display, test_err := host.source_resolve_package(
+				entry_id, "core:testing", permanent_allocator(),
+			)
+			if test_err != .None {
+				compiler_error("Unable to resolve the 'core:testing' package")
 			}
-			try_add_import_path(p, s, s, init_pos, Package_Normal)
+			try_add_import_package(
+				p, test_id, test_display, "core:testing", init_pos, Package_Normal,
+			)
 		}
 
 		for path in build_context.extra_packages {
-			fullpath := path_spelled_existing(permanent_allocator(), path, nil)
-			if !path_is_directory(fullpath) && !strings.has_suffix(fullpath, ".odin") {
-				error(
-					TokenPos{},
-					"Expected either a directory or a .odin file, got '%s'\n",
-					fullpath,
-				)
-				thread_pool_wait()
-				return ParseFile_WrongExtension
-			}
-			string_set_add(
-				&extra_fullpaths,
-				package_identity_key(permanent_allocator(), fullpath),
+			extra_id, extra_display, extra_err := host.source_resolve_package(
+				entry_id, path, permanent_allocator(),
 			)
-			try_add_import_path(p, fullpath, fullpath, init_pos, Package_Normal)
+			if extra_err != .None {
+				error(TokenPos{}, "Unable to resolve extra package '%s'\n", path)
+				thread_pool_wait()
+				return ParseFile_GeneralError
+			}
+			append(&extra_ids, extra_id)
+			try_add_import_package(
+				p, extra_id, extra_display, path, init_pos, Package_Normal,
+			)
 		}
 	}
 
 	thread_pool_wait()
-
-	// NOTE(bill): It only matters than error has occured, not which error
-	if any_errors() {
-		return ParseFile_GeneralError
-	}
+	if any_errors() do return ParseFile_GeneralError
 
 	for pkg in p.packages {
-		key := package_identity_key(heap_allocator(), pkg.fullpath)
-		pkg.is_extra = string_set_exists(&extra_fullpaths, key)
-		delete(key, heap_allocator())
+		for id in extra_ids {
+			if pkg.source_id == u64(id) {
+				pkg.is_extra = true
+				break
+			}
+		}
 		for file in pkg.files {
 			sync.atomic_add(&p.total_seen_load_directive_count, sync.atomic_load(&file.seen_load_directive_count))
 		}

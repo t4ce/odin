@@ -123,6 +123,7 @@ AstDelayQueue_COUNT :: AstDelayQueueKind.AstDelayQueue_COUNT
 
 AstFile :: struct {
 	id:                              i32,
+	source_origin:                   u64,
 	index_in_pkg:                    i32, // once the package's files are sorted by name, see `check_create_file_scopes`
 	flags:                           u32,
 	pkg:                             ^AstPackage,
@@ -222,6 +223,7 @@ AstPackageExportedEntity :: struct {
 AstPackage :: struct {
 	kind:                  PackageKind,
 	id:                    int,
+	source_id:             u64,
 	name:                  string,
 	fullpath:              string,
 	files:                 [dynamic]^AstFile,

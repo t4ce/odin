@@ -35,14 +35,10 @@ compile :: proc(options: Compile_Options) -> int {
 	checker.init_global_error_collector()
 	bc := &checker.build_context
 	bc.has_ansi_terminal_colours = host.integration.ansi_colors
-	for collection in host.integration.library_collections {
-		checker.add_library_collection(collection.name, collection.path)
-	}
 
 	checker.map_init(&bc.defined_values)
 	bc.export_semantics_for.allocator = context.allocator
 	bc.sandbox_roots.allocator = context.allocator
-	for root in host.integration.sandbox_roots do append(&bc.sandbox_roots, root)
 	checker.init_build_context_error_pos_style()
 	bc.command_kind = checker.Command_check
 	if build {

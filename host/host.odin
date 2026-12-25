@@ -37,16 +37,6 @@ Api :: struct {
 // Set by the driver before anything else runs.
 api: ^Api
 
-path_exists :: proc(path: string) -> bool {
-	_, err := source_stat(path)
-	return err == .None
-}
-
-path_is_directory :: proc(path: string) -> bool {
-	st, err := source_stat(path)
-	return err == .None && st.is_dir
-}
-
 // Printing. Formats into a stack buffer, or the heap for long messages, then
 // writes the whole message at once.
 

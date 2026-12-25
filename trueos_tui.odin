@@ -33,12 +33,10 @@ wrap_blueprint :: proc(object: []u8, allocator: runtime.Allocator) -> []u8 {
 @(private = "file")
 tui_compile_formatter :: proc(parallelity: host.Parallelity) -> (ok: bool, blueprint_path: string) {
 	directory := ".odinc-examples/formatter"
-	source_path := ".odinc-examples/formatter/main.odin"
 	object_path := ".odinc-examples/formatter/formatter.o"
 	blueprint_path = ".odinc-examples/formatter/formatter.bp"
 	if platform.create_dir_all(directory) != .None do return false, blueprint_path
-	err := platform.write_file_atomic(source_path, transmute([]u8)EMBEDDED_FORMATTER_SOURCE, runtime.heap_allocator())
-	if err != .None do return false, blueprint_path
+	driver_set_memory_entry(transmute([]u8)EMBEDDED_FORMATTER_SOURCE, ".odinc-examples/formatter/main.odin")
 
 	parallelity_flag := "-parallelity:1"
 	switch host.parallelity_lanes(parallelity) {
@@ -48,7 +46,7 @@ tui_compile_formatter :: proc(parallelity: host.Parallelity) -> (ok: bool, bluep
 	}
 	args := [?]string{
 		"build",
-		directory,
+		"@memory",
 		"-build-mode:obj",
 		strings.concatenate({"-out:", object_path}),
 		"-target:freestanding_amd64_sysv",
@@ -63,7 +61,7 @@ tui_compile_formatter :: proc(parallelity: host.Parallelity) -> (ok: bool, bluep
 	context = saved_context
 	if status != 0 do return false, blueprint_path
 
-	object, read_err := host.source_read_file(object_path, runtime.heap_allocator())
+	object, read_err := platform.read_file(object_path, runtime.heap_allocator())
 	if read_err != .None do return false, blueprint_path
 	defer delete(object, runtime.heap_allocator())
 	blueprint := wrap_blueprint(object, runtime.heap_allocator())
@@ -74,7 +72,7 @@ tui_compile_formatter :: proc(parallelity: host.Parallelity) -> (ok: bool, bluep
 @(private = "file")
 tui_launch_formatter :: proc(blueprint_path: string) -> bool {
 	heap := runtime.heap_allocator()
-	data, read_err := host.source_read_file(blueprint_path, heap)
+	data, read_err := platform.read_file(blueprint_path, heap)
 	if read_err != .None do return false
 	defer delete(data, heap)
 	if platform.create_dir_all("common/odinc") != .None do return false
@@ -93,7 +91,7 @@ tui_sdk_installed :: proc() -> bool {
 
 @(private = "file")
 tui_install_sdk :: proc() -> bool {
-	if !host.path_exists(SDK_ARCHIVE_PATH) do return false
+	if _, meta_err := platform.metadata(SDK_ARCHIVE_PATH, runtime.heap_allocator()); meta_err != .None do return false
 	unpack := platform.unpack_archive(SDK_ARCHIVE_PATH, ".")
 	if unpack == 0 || !platform.wait_archive(unpack) do return false
 	_ = platform.trueos_cabi_archive_discard(unpack)
@@ -122,8 +120,8 @@ tui_draw :: proc(cols, rows: int, status: string, built: bool, parallelity: host
 			"%s\r\n" +
 			"\r\n" +
 			"Output: %s\r\n",
-		status,
 		host.parallelity_lanes(parallelity),
+		status,
 		".odinc-examples/formatter/formatter.bp" if built else "not built",
 	)
 	platform.write(1, transmute([]u8)text)

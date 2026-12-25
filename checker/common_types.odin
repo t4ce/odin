@@ -137,6 +137,8 @@ FileInfo :: struct {
 	fullpath: string,
 	size:     i64,
 	is_dir:   bool,
+	origin:   u64,
+	bytes:    []u8,
 }
 
 ReadDirectoryError :: enum i32 {

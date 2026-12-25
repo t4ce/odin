@@ -1,6 +1,7 @@
 package odinc2
 
 import "checker"
+import "base:runtime"
 import "core:flags"
 import "core:fmt"
 import "core:strings"
@@ -145,11 +146,6 @@ parse_compile_options :: proc(args: []string) -> (Compile_Options, int, bool) {
 }
 
 driver_apply_cli_options :: proc(options: ^Compile_Options) -> bool {
-	checker.build_context.command = "build" if options.build else "check"
-	entry, entry_ok := resolve_initial_package(options.pkg, options.file)
-	if !entry_ok do return false
-	options.pkg = entry
-	collections := host.integration.library_collections
 	for spec in options.collection {
 		name, _, path := strings.partition(spec, "=")
 		if name == "" || path == "" {
@@ -168,93 +164,22 @@ driver_apply_cli_options :: proc(options: ^Compile_Options) -> bool {
 			fmt.eprintln("Library collection name 'system' is reserved")
 			return false
 		}
-		for collection in collections {
-			if collection.name == name {
-				fmt.eprintf("Library collection '%s' already exists with path '%s'\n", name, collection.path)
-				return false
-			}
-		}
-		fullpath := checker.path_spelled_existing(context.allocator, path, nil)
-		if !host.path_is_directory(fullpath) {
-			fmt.eprintf("Library collection '%s' path must be a directory, got '%s'\n", name, fullpath if fullpath != "" else path)
+		if existing, exists := source_state.collections[name]; exists {
+			fmt.eprintf("Library collection '%s' already exists with path '%s'\n", name, existing)
 			return false
 		}
-		append(&collections, host.Library_Collection{name, fullpath})
+		if !driver_is_directory(path) {
+			fmt.eprintf("Library collection '%s' path must be a directory, got '%s'\n", name, path)
+			return false
+		}
+		source_state.collections[name] = strings.clone(path, runtime.heap_allocator())
 	}
-	host.integration.library_collections = collections
-
-	roots := host.integration.sandbox_roots
 	for path in options.sandbox_root {
-		fullpath := checker.path_spelled_existing(context.allocator, path, nil)
-		if !host.path_is_directory(fullpath) {
-			fmt.eprintf("-sandbox-root must be a directory, got '%s'\n", fullpath if fullpath != "" else path)
+		if !driver_is_directory(path) {
+			fmt.eprintf("-sandbox-root must be a directory, got '%s'\n", path)
 			return false
 		}
-		append(&roots, fullpath)
+		append(&source_state.sandbox_roots, strings.clone(path, runtime.heap_allocator()))
 	}
-	host.integration.sandbox_roots = roots
 	return true
 }
-
-resolve_initial_package :: proc(
-	path: string,
-	single_file: bool,
-) -> (
-	string,
-	bool,
-) {
-	if path != "" && host.path_is_directory(path) {
-		return path, true
-	}
-	if single_file {
-		if !strings.has_suffix(path, ".odin") {
-			fmt.eprintf(
-				"Expected either a directory or a .odin file, got '%s'\n",
-				path,
-			)
-		} else if !host.path_exists(path) {
-			fmt.eprintf("The file '%s' was not found.\n", path)
-		} else {
-			return path, true
-		}
-		return "", false
-	}
-
-	collection, _, relative_path := strings.partition(path, ":")
-	if collection != "" && relative_path != "" {
-		if collection == "core" &&
-		   (strings.has_prefix(relative_path, "runtime") ||
-				   strings.has_prefix(relative_path, "intrinsics") ||
-				   strings.has_prefix(relative_path, "builtin")) {
-			collection = "base"
-		}
-		base: string
-		if checker.find_library_collection_path(collection, &base) {
-			fullpath := checker.get_fullpath_relative(
-				context.allocator,
-				base,
-				relative_path,
-				nil,
-			)
-			if host.path_is_directory(fullpath) {
-				return fullpath, true
-			}
-		}
-	}
-
-	command := checker.build_context.command
-	fmt.eprintf(
-		"ERROR: `odinc2 %s` takes a package/directory as its first argument.\n",
-		command,
-	)
-	if host.path_exists(path) {
-		fmt.eprintf("Did you mean `odinc2 %s %s -file`?\n", command, path)
-		fmt.eprintln(
-			"The `-file` flag tells it to treat a file as a self-contained package.",
-		)
-	} else {
-		fmt.eprintf("The file '%s' was not found.\n", path)
-	}
-	return "", false
-}
-

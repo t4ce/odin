@@ -896,7 +896,6 @@ release_held_errors :: proc() {
 	if sync.atomic_load(&global_error_collector.count) >
 	   i64(MAX_ERROR_COLLECTOR_COUNT()) {
 		print_all_errors()
-		mutex_unlock(&global_error_collector.mutex)
 		return
 	}
 }

@@ -426,6 +426,8 @@ LoadFileCache :: struct {
 	exists:     bool,
 	mutex:      BlockingMutex, // for everything below
 	path:       string,
+	origin:     u64,
+	relative:   string,
 	file_error: gbFileError,
 	is_dir:     bool,
 	outside:    bool,
@@ -442,6 +444,8 @@ LoadDirectoryCache :: struct {
 	loaded:     bool,
 	mutex:      BlockingMutex, // for everything below
 	path:       string,
+	origin:     u64,
+	relative:   string,
 	file_error: gbFileError,
 	files:      [dynamic]^LoadFileCache,
 }

@@ -1157,45 +1157,47 @@ find_package_by_path :: proc(
 
 // gb_internal AstPackage *get_runtime_package(CheckerInfo *info)
 get_runtime_package :: proc(info: ^CheckerInfo) -> ^AstPackage {
-	name := "runtime"
-	a := heap_allocator()
-	path := get_fullpath_base_collection(a, name, nil)
-	defer delete(path, a)
-	found := find_package_by_path(info, path)
-	if found == nil {
-		host.eprintf("Name: %s\n", name)
-		host.eprintf("Fullpath: %s\n", path)
-		for entry in info.packages.entries {host.eprintf("%s\n", entry.key)}
-		fmt.assertf(found != nil, "Missing core package %s", name)
+	id, _, err := host.source_resolve_package(global_entry_source_id, "base:runtime", heap_allocator())
+	found := find_package_by_source_id_identity(id)
+	if found != nil {
+		if p := string_map_get(&info.packages, found.fullpath); p != nil do found = p^
 	}
-	return found^
+	if found == nil {
+		fmt.assertf(found != nil, "Missing core package runtime (resolve error=%v)", err)
+	}
+	return found
 }
 
 // gb_internal AstPackage *get_core_package(CheckerInfo *info, String name)
 get_core_package :: proc(info: ^CheckerInfo, name: string) -> ^AstPackage {
 	if name == "runtime" {return get_runtime_package(info)}
-	a := heap_allocator()
-	path := get_fullpath_core_collection(a, name, nil)
-	defer delete(path, a)
-	found := find_package_by_path(info, path)
+	spec := strings.concatenate({"core:", name}, heap_allocator())
+	defer delete(spec, heap_allocator())
+	id, _, err := host.source_resolve_package(global_entry_source_id, spec, heap_allocator())
+	found := find_package_by_source_id_identity(id)
+	if found != nil {
+		if p := string_map_get(&info.packages, found.fullpath); p != nil do found = p^
+	}
 	if found == nil {
 		host.eprintf("Name: %s\n", name)
-		host.eprintf("Fullpath: %s\n", path)
 		for entry in info.packages.entries {host.eprintf("%s\n", entry.key)}
-		fmt.assertf(found != nil, "Missing core package %s", name)
+		fmt.assertf(found != nil, "Missing core package %s (resolve error=%v)", name, err)
 	}
-	return found^
+	return found
 }
 
 // gb_internal AstPackage *try_get_core_package(CheckerInfo *info, String name)
 try_get_core_package :: proc(info: ^CheckerInfo, name: string) -> ^AstPackage {
 	if name == "runtime" {return get_runtime_package(info)}
-	a := heap_allocator()
-	path := get_fullpath_core_collection(a, name, nil)
-	defer delete(path, a)
-	found := find_package_by_path(info, path)
-	if found == nil {return nil}
-	return found^
+	spec := strings.concatenate({"core:", name}, heap_allocator())
+	defer delete(spec, heap_allocator())
+	id, _, err := host.source_resolve_package(global_entry_source_id, spec, heap_allocator())
+	if err != .None do return nil
+	found := find_package_by_source_id_identity(id)
+	if found == nil do return nil
+	p := string_map_get(&info.packages, found.fullpath)
+	if p == nil do return nil
+	return p^
 }
 
 // gb_internal void add_package_dependency(CheckerContext *c, char const *package_name, char const *name, bool required=false)
