@@ -353,7 +353,7 @@ source_state_set_root :: proc(root: string) {
 
 driver_configure_source :: proc(entry_locator: string, single_file: bool) {
 	source_state.entry_locator = strings.clone(entry_locator, runtime.heap_allocator())
-	source_state.single_file = single_file
+	source_state.single_file = single_file || entry_locator == "@memory"
 }
 
 @(private = "file")
@@ -377,7 +377,7 @@ source_resolve_candidate :: proc(importer: host.Package_ID, spec: string) -> str
 
 source_resolve_package :: proc(user_data: rawptr, importer: host.Package_ID, spec: string, allocator: runtime.Allocator) -> (host.Package_ID, string, host.Source_Error) {
 	if importer == 0 && source_state.entry_locator == "@memory" {
-		if source_state.single_file && len(source_state.pkg_paths) == 0 {
+		if len(source_state.pkg_paths) == 0 {
 			append(&source_state.pkg_paths, strings.clone(memory_entry_display, runtime.heap_allocator()))
 			append(&source_state.origin_dirs, "")
 			return 1, strings.clone(memory_entry_display, allocator), .None
